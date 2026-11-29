@@ -47,9 +47,20 @@ type moreCommitsLoadedMsg struct {
 	err     error
 }
 
+type diffDebounceMsg struct {
+	seq int
+}
+
+func diffDebounceCmd(seq int) tea.Cmd {
+	return tea.Tick(60*time.Millisecond, func(time.Time) tea.Msg {
+		return diffDebounceMsg{seq: seq}
+	})
+}
+
 type diffLoadedMsg struct {
 	path   string
 	diff   string
+	reqSeq int
 	silent bool
 	err    error
 }
@@ -89,6 +100,13 @@ type deleteBranchErrMsg struct {
 	force   bool
 	lastCmd string
 	err     error
+}
+
+type conflictFileLoadedMsg struct {
+	path     string
+	content  string
+	isBinary bool
+	err      error
 }
 
 type editorFinishedMsg struct {
@@ -151,14 +169,18 @@ func loadMoreCommitsCmd(client *git.Client, ref string, skip, limit int) tea.Cmd
 	}
 }
 
-func loadDiffCmd(client *git.Client, file git.FileStatus) tea.Cmd {
-	return loadDiffWithSilentCmd(client, file, false)
+func loadDiffCmd(client *git.Client, file git.FileStatus, fullFile bool) tea.Cmd {
+	return loadDiffSeqCmd(client, file, fullFile, 0, false)
 }
 
-func loadDiffWithSilentCmd(client *git.Client, file git.FileStatus, silent bool) tea.Cmd {
+func loadDiffWithSilentCmd(client *git.Client, file git.FileStatus, fullFile, silent bool) tea.Cmd {
+	return loadDiffSeqCmd(client, file, fullFile, 0, silent)
+}
+
+func loadDiffSeqCmd(client *git.Client, file git.FileStatus, fullFile bool, reqSeq int, silent bool) tea.Cmd {
 	return func() tea.Msg {
-		diff, err := client.DiffFile(context.Background(), file)
-		return diffLoadedMsg{path: file.Path, diff: diff, silent: silent, err: err}
+		diff, err := client.DiffFileWithContext(context.Background(), file, fullFile)
+		return diffLoadedMsg{path: file.Path, diff: diff, reqSeq: reqSeq, silent: silent, err: err}
 	}
 }
 
@@ -178,17 +200,17 @@ func loadCommitDiffWithSilentCmd(client *git.Client, hash string, silent bool) t
 	}
 }
 
-func loadCommitFileDiffCmd(client *git.Client, hash string, fileIdx int, files []git.CommitFile) tea.Cmd {
-	return loadCommitFileDiffWithSilentCmd(client, hash, fileIdx, files, false)
+func loadCommitFileDiffCmd(client *git.Client, hash string, fileIdx int, files []git.CommitFile, fullFile bool) tea.Cmd {
+	return loadCommitFileDiffWithSilentCmd(client, hash, fileIdx, files, fullFile, false)
 }
 
-func loadCommitFileDiffWithSilentCmd(client *git.Client, hash string, fileIdx int, files []git.CommitFile, silent bool) tea.Cmd {
+func loadCommitFileDiffWithSilentCmd(client *git.Client, hash string, fileIdx int, files []git.CommitFile, fullFile, silent bool) tea.Cmd {
 	return func() tea.Msg {
 		if fileIdx <= 0 || fileIdx > len(files) {
 			diff, err := client.ShowCommit(context.Background(), hash)
 			return commitDiffLoadedMsg{hash: hash, fileIdx: 0, files: files, diff: diff, silent: silent, err: err}
 		}
-		diff, err := client.DiffCommitFile(context.Background(), hash, files[fileIdx-1].Path)
+		diff, err := client.DiffCommitFileWithContext(context.Background(), hash, files[fileIdx-1].Path, fullFile)
 		return commitDiffLoadedMsg{hash: hash, fileIdx: fileIdx, files: files, diff: diff, silent: silent, err: err}
 	}
 }
@@ -403,6 +425,22 @@ func resolveConflictCmd(client *git.Client, path string, side git.ConflictSide) 
 			label = "deles (theirs)"
 		}
 		return actionDoneMsg{message: fmt.Sprintf("Conflito resolvido (%s): %s", label, path), lastCmd: client.LastCommand()}
+	}
+}
+
+func loadConflictFileCmd(client *git.Client, path string) tea.Cmd {
+	return func() tea.Msg {
+		content, isBin, err := client.ReadConflictFile(context.Background(), path)
+		return conflictFileLoadedMsg{path: path, content: content, isBinary: isBin, err: err}
+	}
+}
+
+func saveResolvedConflictCmd(client *git.Client, path, content string) tea.Cmd {
+	return func() tea.Msg {
+		if err := client.SaveResolvedConflict(context.Background(), path, content); err != nil {
+			return actionDoneMsg{lastCmd: client.LastCommand(), err: err}
+		}
+		return actionDoneMsg{message: fmt.Sprintf("Conflito salvo e preparado: %s", path), lastCmd: client.LastCommand()}
 	}
 }
 

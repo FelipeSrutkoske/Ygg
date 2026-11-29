@@ -3,7 +3,9 @@ package tui
 import (
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
+	"time"
 
 	"charm.land/bubbles/v2/help"
 	"charm.land/bubbles/v2/key"
@@ -20,8 +22,8 @@ import (
 type tabKind int
 
 const (
-	tabBranches tabKind = iota
-	tabChanges
+	tabChanges tabKind = iota
+	tabBranches
 	tabCommits
 	tabStashes
 )
@@ -44,6 +46,8 @@ const (
 	modalDropStash
 	modalAbortOp
 	modalDiffView
+	modalConflictResolver
+	modalTheme
 	modalRevertCommit
 	modalCherryPick
 )
@@ -80,8 +84,17 @@ type Model struct {
 
 	sideBySideDiff    bool
 	diffModeSet       bool
+	fullFileDiff      bool
 	activeHunkIdx     int
+	activeChangeIdx   int
 	diffModalViewport viewport.Model
+	helpViewport      viewport.Model
+	conflict          conflictResolverState
+	themeIdx          int
+	prevThemeID       string
+	lastListWheelAt   time.Time
+	lastListWheelDir  int
+	diffReqSeq        int
 
 	modal             modalKind
 	apiKeyReturnModal modalKind
@@ -113,6 +126,7 @@ func NewModel(client *git.Client) Model {
 	sp := spinner.New(spinner.WithSpinner(spinner.MiniDot))
 	vp := viewport.New()
 	diffVP := viewport.New()
+	helpVP := viewport.New()
 
 	ti := textinput.New()
 	ti.CharLimit = 120
@@ -124,12 +138,15 @@ func NewModel(client *git.Client) Model {
 	fi.Placeholder = "digite para filtrar..."
 
 	h := help.New()
-	st := defaultStyles()
+	cfg, _ := config.Load()
+	th := lookupTheme(cfg.Theme)
+	st := stylesForTheme(th)
 
 	return Model{
 		client:            client,
 		viewport:          vp,
 		diffModalViewport: diffVP,
+		helpViewport:      helpVP,
 		spinner:           sp,
 		input:             ti,
 		filterInput:       fi,
@@ -155,6 +172,10 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.syncRightPane()
 		if m.modal == modalDiffView {
 			m.syncDiffModal()
+		} else if m.modal == modalConflictResolver {
+			m.syncConflictResolverViewport()
+		} else if m.modal == modalHelp {
+			m.syncHelpModal()
 		}
 		return m, nil
 
@@ -195,14 +216,14 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		prevFilePath := ""
-		if msg.silent && m.activeTab == tabChanges {
+		if m.activeTab == tabChanges {
 			if vis := m.visibleFiles(); len(vis) > 0 && m.fileIdx >= 0 && m.fileIdx < len(vis) {
 				prevFilePath = vis[m.fileIdx].Path
 			}
 		}
 		m.state = msg.state
 		m.branches = msg.branches
-		m.files = msg.status
+		m.files = sortStatusFiles(msg.status)
 		m.stashes = msg.stashes
 		if prevFilePath != "" {
 			for i, f := range m.visibleFiles() {
@@ -213,6 +234,10 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 		}
 		m.clampCursors()
+		if m.state.ActiveOp != git.OpNone && m.state.ConflictCount == 0 &&
+			strings.HasPrefix(m.status, "Conflito ") && !strings.Contains(m.status, "Pressione 'C'") {
+			m.status += " — todos resolvidos! Pressione 'C' para continuar."
+		}
 		if m.activeTab == tabCommits && m.state.Kind != git.KindNotARepo {
 			return m, loadCommitsWithSilentCmd(m.client, m.historyRef(), msg.silent)
 		}
@@ -275,7 +300,20 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 
+	case diffDebounceMsg:
+		if msg.seq != m.diffReqSeq || m.activeTab != tabChanges {
+			return m, nil
+		}
+		files := m.visibleFiles()
+		if len(files) == 0 || m.fileIdx < 0 || m.fileIdx >= len(files) {
+			return m, nil
+		}
+		return m, loadDiffSeqCmd(m.client, files[m.fileIdx], m.fullFileDiff, m.diffReqSeq, false)
+
 	case diffLoadedMsg:
+		if msg.reqSeq > 0 && msg.reqSeq != m.diffReqSeq && !msg.silent {
+			return m, nil
+		}
 		if msg.silent {
 			if msg.err != nil {
 				return m, nil
@@ -462,6 +500,15 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.errMsg = msg.err.Error()
 		return m, nil
 
+	case conflictFileLoadedMsg:
+		if msg.err != nil {
+			m.errMsg = msg.err.Error()
+			return m, nil
+		}
+		m.errMsg = ""
+		m.openConflictResolver(msg.path, msg.content, msg.isBinary)
+		return m, nil
+
 	case editorFinishedMsg:
 		if msg.err != nil {
 			m.errMsg = "Erro ao abrir editor: " + msg.err.Error()
@@ -487,6 +534,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, cmd
 		}
 		return m, nil
+
+	case tea.MouseWheelMsg:
+		return m.handleMouseWheel(msg)
 
 	case tea.KeyPressMsg:
 		if m.modal != modalNone {
@@ -658,7 +708,10 @@ func (m *Model) refreshSelectionWithSilentCmd(silent bool) tea.Cmd {
 			m.syncRightPane()
 			return nil
 		}
-		return loadDiffWithSilentCmd(m.client, files[m.fileIdx], silent)
+		if !silent {
+			m.diffReqSeq++
+		}
+		return loadDiffSeqCmd(m.client, files[m.fileIdx], m.fullFileDiff, m.diffReqSeq, silent)
 
 	case tabCommits:
 		commits := m.visibleCommits()
@@ -699,7 +752,7 @@ func (m *Model) loadSelectedCommitFileWithSilentCmd(silent bool) tea.Cmd {
 	if m.commitFileIdx <= 0 || m.commitFileIdx > len(m.commitFiles) {
 		return loadCommitDiffWithSilentCmd(m.client, hash, silent)
 	}
-	return loadCommitFileDiffWithSilentCmd(m.client, hash, m.commitFileIdx, m.commitFiles, silent)
+	return loadCommitFileDiffWithSilentCmd(m.client, hash, m.commitFileIdx, m.commitFiles, m.fullFileDiff, silent)
 }
 
 func (m *Model) openDiffModal() {
@@ -707,6 +760,7 @@ func (m *Model) openDiffModal() {
 		m.sideBySideDiff = m.width >= 100
 	}
 	m.activeHunkIdx = 0
+	m.activeChangeIdx = 0
 	m.modal = modalDiffView
 	m.syncDiffModal()
 	m.diffModalViewport.GotoTop()
@@ -740,7 +794,7 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		return m, tea.Quit
 	}
 	if key.Matches(msg, m.keys.Help) {
-		m.modal = modalHelp
+		m.openHelpModal()
 		return m, nil
 	}
 	if key.Matches(msg, m.keys.Refresh) {
@@ -752,6 +806,12 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		m.openAPIKeyModal(modalNone, false, "")
 		return m, nil
 	}
+	if key.Matches(msg, m.keys.Theme) {
+		m.prevThemeID = m.styles.theme.ID
+		m.themeIdx = themeIndex(m.prevThemeID)
+		m.modal = modalTheme
+		return m, nil
+	}
 	if msg.String() == "esc" && m.filterQuery != "" {
 		m.filterQuery = ""
 		m.filterInput.SetValue("")
@@ -761,24 +821,6 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 
 	if m.state.Kind == git.KindNotARepo {
 		return m, nil
-	}
-
-	// 1/2/e tem prioridade quando o arquivo selecionado esta em conflito
-	if m.activeTab == tabChanges {
-		files := m.visibleFiles()
-		if len(files) > 0 && files[m.fileIdx].IsConflicted {
-			f := files[m.fileIdx]
-			switch {
-			case key.Matches(msg, m.keys.KeepOurs):
-				m.loading = true
-				return m, tea.Batch(m.spinner.Tick, resolveConflictCmd(m.client, f.Path, git.SideOurs))
-			case key.Matches(msg, m.keys.AcceptTheirs):
-				m.loading = true
-				return m, tea.Batch(m.spinner.Tick, resolveConflictCmd(m.client, f.Path, git.SideTheirs))
-			case key.Matches(msg, m.keys.OpenEditor):
-				return m, openEditorCmd(m.state.RootDir, f.Path)
-			}
-		}
 	}
 
 	switch {
@@ -808,10 +850,10 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 	case key.Matches(msg, m.keys.NextTab):
 		switch m.activeTab {
-		case tabBranches:
-			m.activeTab = tabChanges
-			return m, m.refreshSelectionCmd()
 		case tabChanges:
+			m.activeTab = tabBranches
+			return m, m.refreshSelectionCmd()
+		case tabBranches:
 			m.activeTab = tabCommits
 			m.syncRightPane()
 			return m, loadCommitsCmd(m.client, m.historyRef())
@@ -819,18 +861,18 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			m.activeTab = tabStashes
 			return m, m.refreshSelectionCmd()
 		default:
-			m.activeTab = tabBranches
+			m.activeTab = tabChanges
 			return m, m.refreshSelectionCmd()
 		}
 	case key.Matches(msg, m.keys.Tab1):
-		if m.activeTab != tabBranches {
-			m.activeTab = tabBranches
+		if m.activeTab != tabChanges {
+			m.activeTab = tabChanges
 			return m, m.refreshSelectionCmd()
 		}
 		return m, nil
 	case key.Matches(msg, m.keys.Tab2):
-		if m.activeTab != tabChanges {
-			m.activeTab = tabChanges
+		if m.activeTab != tabBranches {
+			m.activeTab = tabBranches
 			return m, m.refreshSelectionCmd()
 		}
 		return m, nil
@@ -1023,8 +1065,26 @@ func (m Model) handleChangesKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		if len(files) == 0 {
 			return m, nil
 		}
+		f := files[m.fileIdx]
+		if f.IsConflicted {
+			return m, loadConflictFileCmd(m.client, f.Path)
+		}
 		m.openDiffModal()
 		return m, nil
+	case key.Matches(msg, m.keys.OpenEditor):
+		if len(files) > 0 {
+			return m, openEditorCmd(m.state.RootDir, files[m.fileIdx].Path)
+		}
+		return m, nil
+	case key.Matches(msg, m.keys.ToggleFullFile):
+		m.fullFileDiff = !m.fullFileDiff
+		m.activeChangeIdx = 0
+		if m.fullFileDiff {
+			m.status = "Modo arquivo completo ativado"
+		} else {
+			m.status = "Modo focado (apenas trechos)"
+		}
+		return m, m.refreshSelectionCmd()
 	case key.Matches(msg, m.keys.Stage):
 		if len(files) == 0 {
 			return m, nil
@@ -1140,6 +1200,13 @@ func (m Model) handleCommitsKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		}
 		m.openDiffModal()
 		return m, nil
+	case key.Matches(msg, m.keys.ToggleFullFile):
+		if len(commits) > 0 && m.commitFileIdx > 0 {
+			m.fullFileDiff = !m.fullFileDiff
+			m.activeChangeIdx = 0
+			return m, m.loadSelectedCommitFileCmd()
+		}
+		return m, nil
 	case key.Matches(msg, m.keys.RevertCommit):
 		if len(commits) == 0 {
 			return m, nil
@@ -1242,10 +1309,26 @@ func (m Model) handleModalKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 
 	switch m.modal {
 	case modalHelp:
-		if k == "esc" || k == "?" || k == "q" || k == "enter" {
+		switch k {
+		case "esc", "?", "h", "q", "enter":
 			m.modal = modalNone
+		case "up", "k":
+			m.helpViewport.ScrollUp(1)
+		case "down", "j":
+			m.helpViewport.ScrollDown(1)
+		case "pgup", "ctrl+u", "K":
+			m.helpViewport.HalfPageUp()
+		case "pgdown", "ctrl+d", "J":
+			m.helpViewport.HalfPageDown()
+		case "g", "home":
+			m.helpViewport.GotoTop()
+		case "G", "end":
+			m.helpViewport.GotoBottom()
 		}
 		return m, nil
+
+	case modalConflictResolver:
+		return m.handleConflictResolverKey(msg)
 
 	case modalDiffView:
 		switch {
@@ -1260,6 +1343,16 @@ func (m Model) handleModalKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			m.diffModeSet = true
 			m.sideBySideDiff = !m.sideBySideDiff
 			m.syncDiffModal()
+			return m, nil
+		case key.Matches(msg, m.keys.ToggleFullFile):
+			if m.activeTab == tabChanges || (m.activeTab == tabCommits && m.commitFileIdx > 0) {
+				m.fullFileDiff = !m.fullFileDiff
+				m.activeChangeIdx = 0
+				if m.activeTab == tabChanges {
+					return m, m.refreshSelectionCmd()
+				}
+				return m, m.loadSelectedCommitFileCmd()
+			}
 			return m, nil
 		case k == "up" || k == "k":
 			m.diffModalViewport.ScrollUp(1)
@@ -1282,7 +1375,12 @@ func (m Model) handleModalKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		case k == "n" || k == "tab":
 			if m.activeTab == tabChanges {
 				parsed := parseUnifiedDiff(m.diffText)
-				if len(parsed.hunks) > 0 && m.activeHunkIdx < len(parsed.hunks)-1 {
+				if m.fullFileDiff {
+					if len(parsed.changeBlocks) > 0 && m.activeChangeIdx < len(parsed.changeBlocks)-1 {
+						m.activeChangeIdx++
+						m.syncDiffModalWithScroll(true)
+					}
+				} else if len(parsed.hunks) > 0 && m.activeHunkIdx < len(parsed.hunks)-1 {
 					m.activeHunkIdx++
 					m.syncDiffModalWithScroll(true)
 				}
@@ -1290,7 +1388,12 @@ func (m Model) handleModalKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			return m, nil
 		case k == "N" || k == "shift+tab":
 			if m.activeTab == tabChanges {
-				if m.activeHunkIdx > 0 {
+				if m.fullFileDiff {
+					if m.activeChangeIdx > 0 {
+						m.activeChangeIdx--
+						m.syncDiffModalWithScroll(true)
+					}
+				} else if m.activeHunkIdx > 0 {
 					m.activeHunkIdx--
 					m.syncDiffModalWithScroll(true)
 				}
@@ -1301,6 +1404,7 @@ func (m Model) handleModalKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 				if m.fileIdx > 0 {
 					m.fileIdx--
 					m.activeHunkIdx = 0
+					m.activeChangeIdx = 0
 					return m, m.refreshSelectionCmd()
 				}
 			} else if m.activeTab == tabCommits {
@@ -1323,6 +1427,7 @@ func (m Model) handleModalKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 				if m.fileIdx < len(files)-1 {
 					m.fileIdx++
 					m.activeHunkIdx = 0
+					m.activeChangeIdx = 0
 					return m, m.refreshSelectionCmd()
 				}
 			} else if m.activeTab == tabCommits {
@@ -1360,6 +1465,10 @@ func (m Model) handleModalKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 				files := m.visibleFiles()
 				if len(files) > 0 {
 					f := files[m.fileIdx]
+					if m.fullFileDiff && !f.IsUntracked && !f.IsConflicted {
+						m.status = "Modo arquivo completo: use 'S' para stage do arquivo ou 'a' para stage por trecho"
+						return m, nil
+					}
 					parsed := parseUnifiedDiff(m.diffText)
 					if len(parsed.hunks) > 0 && !f.IsUntracked && !f.IsConflicted {
 						idx := min(max(0, m.activeHunkIdx), len(parsed.hunks)-1)
@@ -1387,12 +1496,16 @@ func (m Model) handleModalKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 				files := m.visibleFiles()
 				if len(files) > 0 {
 					f := files[m.fileIdx]
+					if m.fullFileDiff && !f.IsUntracked && !f.IsConflicted {
+						m.status = "Pressione 'a' para voltar ao modo focado e descartar um trecho"
+						return m, nil
+					}
 					parsed := parseUnifiedDiff(m.diffText)
 					if len(parsed.hunks) > 0 && !f.IsUntracked && !f.IsConflicted {
 						idx := min(max(0, m.activeHunkIdx), len(parsed.hunks)-1)
 						h := parsed.hunks[idx]
 						m.modal = modalDiscardHunk
-						m.modalTarget = fmt.Sprintf("%s (Hunk %d/%d)", f.Path, idx+1, len(parsed.hunks))
+						m.modalTarget = fmt.Sprintf("%s (Trecho %d/%d)", f.Path, idx+1, len(parsed.hunks))
 						m.modalFile = f
 						m.modalHunkPatch = h.patch
 						m.modalHunkStaged = h.staged || (f.IsStaged && !f.IsUnstaged)
@@ -1685,6 +1798,45 @@ func (m Model) handleModalKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 
+	case modalTheme:
+		themes := availableThemes()
+		switch k {
+		case "esc", "q":
+			m.styles = stylesForTheme(lookupTheme(m.prevThemeID))
+			m.modal = modalNone
+			m.syncRightPane()
+			return m, nil
+		case "up", "k":
+			if m.themeIdx > 0 {
+				m.themeIdx--
+				m.styles = stylesForTheme(themes[m.themeIdx])
+				m.syncRightPane()
+			}
+			return m, nil
+		case "down", "j":
+			if m.themeIdx < len(themes)-1 {
+				m.themeIdx++
+				m.styles = stylesForTheme(themes[m.themeIdx])
+				m.syncRightPane()
+			}
+			return m, nil
+		case "enter":
+			chosen := themes[m.themeIdx]
+			cfg, _ := config.Load()
+			cfg.Theme = chosen.ID
+			if err := config.Save(cfg); err != nil {
+				m.errMsg = fmt.Sprintf("Erro ao salvar tema: %v", err)
+			} else {
+				m.errMsg = ""
+				m.status = "Tema alterado para " + chosen.Name
+			}
+			m.styles = stylesForTheme(chosen)
+			m.modal = modalNone
+			m.syncRightPane()
+			return m, nil
+		}
+		return m, nil
+
 	case modalStashSwitch:
 		switch k {
 		case "esc":
@@ -1732,4 +1884,135 @@ func (m Model) execStashSwitch() (tea.Model, tea.Cmd) {
 	default:
 		return m, nil
 	}
+}
+
+func (m Model) handleMouseWheel(msg tea.MouseWheelMsg) (tea.Model, tea.Cmd) {
+	mouse := msg.Mouse()
+	var delta int
+	switch mouse.Button {
+	case tea.MouseWheelUp:
+		delta = -1
+	case tea.MouseWheelDown:
+		delta = 1
+	default:
+		return m, nil
+	}
+
+	const wheelLines = 1
+	const listWheelBurstCooldown = 50 * time.Millisecond
+
+	switch m.modal {
+	case modalHelp:
+		if delta < 0 {
+			m.helpViewport.ScrollUp(wheelLines)
+		} else {
+			m.helpViewport.ScrollDown(wheelLines)
+		}
+		return m, nil
+	case modalDiffView:
+		if delta < 0 {
+			m.diffModalViewport.ScrollUp(wheelLines)
+		} else {
+			m.diffModalViewport.ScrollDown(wheelLines)
+		}
+		return m, nil
+	case modalConflictResolver:
+		if delta < 0 {
+			m.conflict.viewport.ScrollUp(wheelLines)
+		} else {
+			m.conflict.viewport.ScrollDown(wheelLines)
+		}
+		return m, nil
+	case modalNone:
+		if m.state.Kind == git.KindNotARepo {
+			return m, nil
+		}
+		leftW, leftH, _, _ := m.paneDimensions()
+		overRight := (m.width >= 90 && mouse.X >= leftW) || (m.width < 90 && mouse.Y >= 3+leftH)
+		if overRight {
+			if delta < 0 {
+				m.viewport.ScrollUp(wheelLines)
+			} else {
+				m.viewport.ScrollDown(wheelLines)
+			}
+			return m, nil
+		}
+		now := time.Now()
+		if !m.lastListWheelAt.IsZero() && m.lastListWheelDir == delta && now.Sub(m.lastListWheelAt) < listWheelBurstCooldown {
+			return m, nil
+		}
+		switch m.activeTab {
+		case tabChanges:
+			files := m.visibleFiles()
+			next := m.fileIdx + delta
+			if next >= 0 && next < len(files) && next != m.fileIdx {
+				m.fileIdx = next
+				m.lastListWheelAt = now
+				m.lastListWheelDir = delta
+				m.diffReqSeq++
+				return m, diffDebounceCmd(m.diffReqSeq)
+			}
+		case tabBranches:
+			branches := m.visibleBranches()
+			next := m.branchIdx + delta
+			if next >= 0 && next < len(branches) && next != m.branchIdx {
+				m.branchIdx = next
+				m.lastListWheelAt = now
+				m.lastListWheelDir = delta
+				return m, m.refreshSelectionCmd()
+			}
+		case tabCommits:
+			commits := m.visibleCommits()
+			next := m.commitIdx + delta
+			if next >= 0 && next < len(commits) && next != m.commitIdx {
+				m.commitIdx = next
+				m.commitFileIdx = 0
+				m.commitFiles = nil
+				m.lastListWheelAt = now
+				m.lastListWheelDir = delta
+				return m, m.refreshSelectionCmd()
+			}
+		case tabStashes:
+			stashes := m.visibleStashes()
+			next := m.stashIdx + delta
+			if next >= 0 && next < len(stashes) && next != m.stashIdx {
+				m.stashIdx = next
+				m.lastListWheelAt = now
+				m.lastListWheelDir = delta
+				return m, m.refreshSelectionCmd()
+			}
+		}
+	}
+	return m, nil
+}
+
+func fileSortGroup(f git.FileStatus) int {
+	if f.IsConflicted {
+		return 0
+	}
+	if f.IsUntracked || f.IndexStatus == 'A' {
+		return 2
+	}
+	return 1
+}
+
+func sortStatusFiles(files []git.FileStatus) []git.FileStatus {
+	if len(files) <= 1 {
+		return files
+	}
+	out := make([]git.FileStatus, len(files))
+	copy(out, files)
+	sort.SliceStable(out, func(i, j int) bool {
+		gi, gj := fileSortGroup(out[i]), fileSortGroup(out[j])
+		if gi != gj {
+			return gi < gj
+		}
+		li := strings.ToLower(out[i].Path)
+		lj := strings.ToLower(out[j].Path)
+		if li != lj {
+			return li < lj
+		}
+		return out[i].Path < out[j].Path
+	})
+	return out
 }

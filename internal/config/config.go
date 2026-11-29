@@ -10,6 +10,7 @@ import (
 
 const (
 	DefaultAIModel = "minimaxai/minimax-m3.1-flash"
+	DefaultTheme   = "charm"
 	appDirName     = "ygg"
 	configFileName = "config.json"
 )
@@ -19,6 +20,7 @@ const (
 type Config struct {
 	AIAPIKey string `json:"ai_api_key,omitempty"`
 	AIModel  string `json:"ai_model,omitempty"`
+	Theme    string `json:"theme,omitempty"`
 }
 
 // ConfigPath returns the path to the user's Ygg config file.
@@ -62,8 +64,14 @@ func applyEnv(cfg Config) Config {
 	if model := strings.TrimSpace(os.Getenv("YGG_AI_MODEL")); model != "" {
 		cfg.AIModel = model
 	}
+	if theme := strings.TrimSpace(os.Getenv("YGG_THEME")); theme != "" {
+		cfg.Theme = theme
+	}
 	if strings.TrimSpace(cfg.AIModel) == "" {
 		cfg.AIModel = DefaultAIModel
+	}
+	if strings.TrimSpace(cfg.Theme) == "" {
+		cfg.Theme = DefaultTheme
 	}
 	return cfg
 }

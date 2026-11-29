@@ -18,6 +18,7 @@ const (
 	defaultLocalTimeout   = 15 * time.Second
 	defaultNetworkTimeout = 60 * time.Second
 	maxPreviewBytes       = 256 * 1024
+	maxConflictFileBytes  = 1024 * 1024
 )
 
 type Client struct {
@@ -209,6 +210,11 @@ func (c *Client) ListCommitFiles(ctx context.Context, hash string) ([]CommitFile
 
 // DiffCommitFile returns the patch diff of a single file within a commit.
 func (c *Client) DiffCommitFile(ctx context.Context, hash, path string) (string, error) {
+	return c.DiffCommitFileWithContext(ctx, hash, path, false)
+}
+
+// DiffCommitFileWithContext returns the patch diff of a single file within a commit, optionally with full-file context.
+func (c *Client) DiffCommitFileWithContext(ctx context.Context, hash, path string, fullFile bool) (string, error) {
 	hash = strings.TrimSpace(hash)
 	if hash == "" {
 		return "", errors.New("commit hash cannot be empty")
@@ -220,7 +226,12 @@ func (c *Client) DiffCommitFile(ctx context.Context, hash, path string) (string,
 	if err != nil {
 		return "", err
 	}
-	stdout, _, err := c.runGit(ctx, rootDir, defaultLocalTimeout, "show", "--format=", "--patch", hash, "--", path)
+	args := []string{"show", "--format=", "--patch"}
+	if fullFile {
+		args = append(args, "-U999999")
+	}
+	args = append(args, hash, "--", path)
+	stdout, _, err := c.runGit(ctx, rootDir, defaultLocalTimeout, args...)
 	if err != nil {
 		return "", err
 	}
@@ -255,6 +266,11 @@ func (c *Client) DiffStaged(ctx context.Context) (string, error) {
 }
 
 func (c *Client) DiffFile(ctx context.Context, file FileStatus) (string, error) {
+	return c.DiffFileWithContext(ctx, file, false)
+}
+
+// DiffFileWithContext returns the diff for a file, optionally expanding context to the full file.
+func (c *Client) DiffFileWithContext(ctx context.Context, file FileStatus, fullFile bool) (string, error) {
 	rootDir, err := c.requireRoot(ctx)
 	if err != nil {
 		return "", err
@@ -266,6 +282,27 @@ func (c *Client) DiffFile(ctx context.Context, file FileStatus) (string, error) 
 
 	if file.IsUntracked {
 		return c.diffUntracked(ctx, rootDir, file.Path)
+	}
+
+	if fullFile {
+		var args []string
+		switch {
+		case file.IsStaged && file.IsUnstaged:
+			if c.hasHead(ctx, rootDir) {
+				args = []string{"diff", "-U999999", "HEAD", "--", file.Path}
+			} else {
+				args = []string{"diff", "--cached", "-U999999", "--", file.Path}
+			}
+		case file.IsStaged:
+			args = []string{"diff", "--cached", "-U999999", "--", file.Path}
+		default:
+			args = []string{"diff", "-U999999", "--", file.Path}
+		}
+		stdout, _, err := c.runGit(ctx, rootDir, defaultLocalTimeout, args...)
+		if err != nil {
+			return "", err
+		}
+		return truncateOutput(string(stdout), maxPreviewBytes), nil
 	}
 
 	if file.IsStaged && file.IsUnstaged {
@@ -811,6 +848,61 @@ func (c *Client) ResolveConflict(ctx context.Context, path string, side Conflict
 	if _, _, err := c.runGit(ctx, rootDir, defaultLocalTimeout, "checkout", sideFlag, "--", path); err != nil {
 		return err
 	}
+	_, _, err = c.runGit(ctx, rootDir, defaultLocalTimeout, "add", "--", path)
+	return err
+}
+
+// ReadConflictFile reads a conflicted file from the repository for interactive resolution.
+func (c *Client) ReadConflictFile(ctx context.Context, path string) (string, bool, error) {
+	if strings.TrimSpace(path) == "" {
+		return "", false, errors.New("file path cannot be empty")
+	}
+	rootDir, err := c.requireRoot(ctx)
+	if err != nil {
+		return "", false, err
+	}
+	absPath, err := safeJoin(rootDir, path)
+	if err != nil {
+		return "", false, err
+	}
+	info, err := os.Stat(absPath)
+	if err != nil {
+		return "", false, err
+	}
+	if info.Size() > maxConflictFileBytes {
+		return "", false, errors.New("arquivo muito grande para o resolvedor interno (>1MB); pressione 'e' para abrir no $EDITOR")
+	}
+	data, err := os.ReadFile(absPath)
+	if err != nil {
+		return "", false, err
+	}
+	if bytes.IndexByte(data, 0) >= 0 {
+		return "", true, nil
+	}
+	return string(data), false, nil
+}
+
+// SaveResolvedConflict writes resolved content to disk preserving file mode and stages the file.
+func (c *Client) SaveResolvedConflict(ctx context.Context, path, content string) error {
+	if strings.TrimSpace(path) == "" {
+		return errors.New("file path cannot be empty")
+	}
+	rootDir, err := c.requireRoot(ctx)
+	if err != nil {
+		return err
+	}
+	absPath, err := safeJoin(rootDir, path)
+	if err != nil {
+		return err
+	}
+	perm := os.FileMode(0o644)
+	if info, statErr := os.Stat(absPath); statErr == nil {
+		perm = info.Mode().Perm()
+	}
+	if err := os.WriteFile(absPath, []byte(content), perm); err != nil {
+		return err
+	}
+	c.setLastCommand("add", "--", path)
 	_, _, err = c.runGit(ctx, rootDir, defaultLocalTimeout, "add", "--", path)
 	return err
 }

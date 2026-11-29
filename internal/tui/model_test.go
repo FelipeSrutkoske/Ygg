@@ -5,6 +5,7 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+	"time"
 
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
@@ -62,15 +63,15 @@ func setupLoadedTestModel() Model {
 
 func TestTabSwitching_AndHistoryTab(t *testing.T) {
 	m := setupLoadedTestModel()
-	if m.activeTab != tabBranches {
-		t.Fatalf("expected initial tabBranches, got %v", m.activeTab)
+	if m.activeTab != tabChanges {
+		t.Fatalf("expected initial tabChanges, got %v", m.activeTab)
 	}
 
-	// Tab -> Changes
+	// Tab -> Branches
 	updated, _ := m.Update(keySpecial(tea.KeyTab))
 	m = updated.(Model)
-	if m.activeTab != tabChanges {
-		t.Fatalf("expected tabChanges after Tab, got %v", m.activeTab)
+	if m.activeTab != tabBranches {
+		t.Fatalf("expected tabBranches after Tab, got %v", m.activeTab)
 	}
 
 	// Tab -> Commits (Histórico)
@@ -83,11 +84,17 @@ func TestTabSwitching_AndHistoryTab(t *testing.T) {
 		t.Errorf("expected loadCommitsCmd when entering tabCommits")
 	}
 
-	// Direct jump with '1', '2', '3'
+	// Direct jump with '1', '2', '3', '4'
 	updated, _ = m.Update(keyRune('1'))
 	m = updated.(Model)
+	if m.activeTab != tabChanges {
+		t.Fatalf("expected tabChanges after '1', got %v", m.activeTab)
+	}
+
+	updated, _ = m.Update(keyRune('2'))
+	m = updated.(Model)
 	if m.activeTab != tabBranches {
-		t.Fatalf("expected tabBranches after '1', got %v", m.activeTab)
+		t.Fatalf("expected tabBranches after '2', got %v", m.activeTab)
 	}
 
 	updated, _ = m.Update(keyRune('3'))
@@ -95,13 +102,21 @@ func TestTabSwitching_AndHistoryTab(t *testing.T) {
 	if m.activeTab != tabCommits {
 		t.Fatalf("expected tabCommits after '3', got %v", m.activeTab)
 	}
+
+	updated, _ = m.Update(keyRune('4'))
+	m = updated.(Model)
+	if m.activeTab != tabStashes {
+		t.Fatalf("expected tabStashes after '4', got %v", m.activeTab)
+	}
 }
 
 func TestQuickFilter_AcrossTabs(t *testing.T) {
 	m := setupLoadedTestModel()
+	updated, _ := m.Update(keyRune('2'))
+	m = updated.(Model)
 
 	// Start filtering in Branches tab
-	updated, _ := m.Update(keyRune('/'))
+	updated, _ = m.Update(keyRune('/'))
 	m = updated.(Model)
 	if !m.filtering {
 		t.Fatalf("expected filtering=true after '/'")
@@ -143,7 +158,7 @@ func TestQuickFilter_AcrossTabs(t *testing.T) {
 func TestDiffModal_VSCodeToggleAndClose(t *testing.T) {
 	m := setupLoadedTestModel()
 
-	updated, _ := m.Update(keyRune('2'))
+	updated, _ := m.Update(keyRune('1'))
 	m = updated.(Model)
 
 	updated, _ = m.Update(diffLoadedMsg{
@@ -152,7 +167,7 @@ func TestDiffModal_VSCodeToggleAndClose(t *testing.T) {
 	})
 	m = updated.(Model)
 
-	// Open VS Code diff modal with Enter
+	// Open diff modal with Enter
 	updated, _ = m.Update(keySpecial(tea.KeyEnter))
 	m = updated.(Model)
 	if m.modal != modalDiffView {
@@ -162,8 +177,8 @@ func TestDiffModal_VSCodeToggleAndClose(t *testing.T) {
 		t.Fatalf("expected sideBySideDiff=true on 120-col terminal")
 	}
 
-	viewSideBySide := m.renderDiffModal()
-	if !strings.Contains(viewSideBySide, "[Lado a Lado]") || !strings.Contains(viewSideBySide, "Original (Antes)") {
+	viewSideBySide := ansiSeqRe.ReplaceAllString(m.renderDiffModal(), "")
+	if !strings.Contains(viewSideBySide, "[Lado a Lado]") || !strings.Contains(viewSideBySide, "Antes") {
 		t.Errorf("expected side-by-side diff modal content, got:\n%s", viewSideBySide)
 	}
 
@@ -173,8 +188,8 @@ func TestDiffModal_VSCodeToggleAndClose(t *testing.T) {
 	if m.sideBySideDiff {
 		t.Fatalf("expected sideBySideDiff=false after 'l'")
 	}
-	viewUnified := m.renderDiffModal()
-	if !strings.Contains(viewUnified, "[Unificado]") || !strings.Contains(viewUnified, "Visualizacao Unificada") {
+	viewUnified := ansiSeqRe.ReplaceAllString(m.renderDiffModal(), "")
+	if !strings.Contains(viewUnified, "[Unificado]") || !strings.Contains(viewUnified, "Unificado") {
 		t.Errorf("expected unified diff modal content, got:\n%s", viewUnified)
 	}
 
@@ -406,12 +421,26 @@ func TestCommitList_AllRowsVisibleAndTabLabel(t *testing.T) {
 		}
 	}
 
-	tabsRow := ansiSeqRe.ReplaceAllString(m.renderTabsRow(40), "")
-	if !strings.Contains(tabsRow, "[2] Change") {
-		t.Errorf("expected '[2] Change' in tabs row, got %q", tabsRow)
+	tabsRow := ansiSeqRe.ReplaceAllString(m.renderTabsRow(44), "")
+	if !strings.Contains(tabsRow, "[2] Branch") {
+		t.Errorf("expected '[2] Branch' in tabs row, got %q", tabsRow)
 	}
-	if strings.Contains(tabsRow, "[2] Alt") {
-		t.Errorf("unexpected '[2] Alt' in tabs row, got %q", tabsRow)
+	if strings.Contains(tabsRow, "]Br") {
+		t.Errorf("unexpected 'Br' abbreviation in tabs row, got %q", tabsRow)
+	}
+}
+
+func TestTabsRow_NeverAbbreviatesBranchToBr(t *testing.T) {
+	m := setupLoadedTestModel()
+	abbreviatedBr := regexp.MustCompile(`\bBr\b|\]Br\b`)
+	for _, w := range []int{28, 32, 36, 40, 46, 60} {
+		row := ansiSeqRe.ReplaceAllString(m.renderTabsRow(w), "")
+		if !strings.Contains(row, "Branch") {
+			t.Errorf("width %d: expected 'Branch' in tabs row, got %q", w, row)
+		}
+		if abbreviatedBr.MatchString(row) {
+			t.Errorf("width %d: unexpected 'Br' abbreviation in tabs row, got %q", w, row)
+		}
 	}
 }
 
@@ -448,8 +477,8 @@ func TestTab4_StashNavigationAndModals(t *testing.T) {
 		t.Fatalf("expected modalNone after Esc")
 	}
 
-	// Switch to Changes tab and press 'z' -> modalCreateStash
-	updated, _ = m.Update(keyRune('2'))
+	// Switch to Changes tab ('1') and press 'z' -> modalCreateStash
+	updated, _ = m.Update(keyRune('1'))
 	m = updated.(Model)
 	updated, _ = m.Update(keyRune('z'))
 	m = updated.(Model)
@@ -460,7 +489,7 @@ func TestTab4_StashNavigationAndModals(t *testing.T) {
 
 func TestDiffModal_HunkNavigationAndDiscardModal(t *testing.T) {
 	m := setupLoadedTestModel()
-	updated, _ := m.Update(keyRune('2'))
+	updated, _ := m.Update(keyRune('1'))
 	m = updated.(Model)
 
 	twoHunkDiff := `diff --git a/main.go b/main.go
@@ -494,8 +523,8 @@ func TestDiffModal_HunkNavigationAndDiscardModal(t *testing.T) {
 	// Open discard hunk confirmation with 'x'
 	updated, _ = m.Update(keyRune('x'))
 	m = updated.(Model)
-	if m.modal != modalDiscardHunk || !strings.Contains(m.modalTarget, "Hunk 2/2") {
-		t.Fatalf("expected modalDiscardHunk for Hunk 2/2, got modal=%v target=%q", m.modal, m.modalTarget)
+	if m.modal != modalDiscardHunk || !strings.Contains(m.modalTarget, "Trecho 2/2") {
+		t.Fatalf("expected modalDiscardHunk for Trecho 2/2, got modal=%v target=%q", m.modal, m.modalTarget)
 	}
 
 	// Esc cancels back to diff modal
@@ -558,7 +587,9 @@ func TestCommitsTab_FileBarDecorationsAndActiveOp(t *testing.T) {
 
 func TestBranchesTab_RenameModal(t *testing.T) {
 	m := setupLoadedTestModel()
-	updated, _ := m.Update(keyRune('M'))
+	updated, _ := m.Update(keyRune('2'))
+	m = updated.(Model)
+	updated, _ = m.Update(keyRune('M'))
 	m = updated.(Model)
 	if m.modal != modalRenameBranch || m.modalTarget != "main" {
 		t.Fatalf("expected modalRenameBranch for main, got modal=%v target=%q", m.modal, m.modalTarget)
@@ -570,7 +601,7 @@ func TestBranchesTab_RenameModal(t *testing.T) {
 
 func TestAutoRefresh_TickAndFocus_PreservesScrollAndSkipsDuringInputModal(t *testing.T) {
 	m := setupLoadedTestModel()
-	updated, _ := m.Update(keyRune('2'))
+	updated, _ := m.Update(keyRune('1'))
 	m = updated.(Model)
 
 	// Load a long diff so viewport can scroll
@@ -664,5 +695,326 @@ func TestAPIKeyModal_CtrlK_Paste_AndUnauthorizedRePrompt(t *testing.T) {
 	}
 	if !strings.Contains(m.renderModal(), "401/403") {
 		t.Errorf("expected 401/403 error rendered in modalAPIKey")
+	}
+}
+
+func TestFullFileDiffToggle_MainAndModal(t *testing.T) {
+	m := setupLoadedTestModel()
+	if m.fullFileDiff {
+		t.Fatalf("expected fullFileDiff=false initially")
+	}
+
+	// Press 'a' in Changes tab -> enables fullFileDiff and returns reload cmd
+	updated, cmd := m.Update(keyRune('a'))
+	m = updated.(Model)
+	if !m.fullFileDiff || cmd == nil {
+		t.Fatalf("expected fullFileDiff=true and non-nil cmd after 'a', got full=%v cmd=%v", m.fullFileDiff, cmd != nil)
+	}
+
+	var lines []string
+	lines = append(lines, "diff --git a/main.go b/main.go", "--- a/main.go", "+++ b/main.go", "@@ -1,20 +1,20 @@")
+	for i := 1; i <= 20; i++ {
+		switch i {
+		case 3:
+			lines = append(lines, "-old3", "+new3")
+		case 17:
+			lines = append(lines, "-old17", "+new17")
+		default:
+			lines = append(lines, fmt.Sprintf(" line%d", i))
+		}
+	}
+	updated, _ = m.Update(diffLoadedMsg{path: "main.go", diff: strings.Join(lines, "\n") + "\n"})
+	m = updated.(Model)
+
+	updated, _ = m.Update(keySpecial(tea.KeyEnter))
+	m = updated.(Model)
+	if m.modal != modalDiffView || m.activeChangeIdx != 0 {
+		t.Fatalf("expected modalDiffView with activeChangeIdx=0, got modal=%v idx=%d", m.modal, m.activeChangeIdx)
+	}
+
+	updated, _ = m.Update(keyRune('n'))
+	m = updated.(Model)
+	if m.activeChangeIdx != 1 {
+		t.Fatalf("expected activeChangeIdx=1 after 'n' in full-file mode, got %d", m.activeChangeIdx)
+	}
+
+	// 'a' inside modal toggles fullFileDiff back off
+	updated, cmd = m.Update(keyRune('a'))
+	m = updated.(Model)
+	if m.fullFileDiff || cmd == nil {
+		t.Fatalf("expected fullFileDiff=false and reload cmd after 'a' in modal")
+	}
+}
+
+func TestMouseWheel_ScrollsRightPaneAndModals(t *testing.T) {
+	m := setupLoadedTestModel()
+	var lines []string
+	lines = append(lines, "diff --git a/main.go b/main.go", "--- a/main.go", "+++ b/main.go", "@@ -1,60 +1,60 @@")
+	for i := 0; i < 60; i++ {
+		lines = append(lines, fmt.Sprintf("+line %d", i))
+	}
+	updated, _ := m.Update(diffLoadedMsg{path: "main.go", diff: strings.Join(lines, "\n") + "\n"})
+	m = updated.(Model)
+
+	// Scroll right pane with mouse wheel down (X=90 is inside right pane at width 120)
+	updated, _ = m.Update(tea.MouseWheelMsg{X: 90, Y: 15, Button: tea.MouseWheelDown})
+	m = updated.(Model)
+	if m.viewport.YOffset() == 0 {
+		t.Fatalf("expected right pane viewport to scroll down on mouse wheel")
+	}
+
+	// Scroll left pane with mouse wheel down (X=5 is inside left pane)
+	updated, _ = m.Update(tea.MouseWheelMsg{X: 5, Y: 10, Button: tea.MouseWheelDown})
+	m = updated.(Model)
+	if m.fileIdx != 1 {
+		t.Fatalf("expected fileIdx=1 after mouse wheel down on left pane, got %d", m.fileIdx)
+	}
+
+	// Open modalDiffView and scroll with mouse wheel
+	updated, _ = m.Update(keySpecial(tea.KeyEnter))
+	m = updated.(Model)
+	updated, _ = m.Update(tea.MouseWheelMsg{X: 50, Y: 15, Button: tea.MouseWheelDown})
+	m = updated.(Model)
+	if m.diffModalViewport.YOffset() == 0 {
+		t.Fatalf("expected diffModalViewport to scroll down on mouse wheel")
+	}
+}
+
+func TestThemeModal_LivePreviewSaveAndCancel(t *testing.T) {
+	tmpCfg := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", tmpCfg)
+	t.Setenv("AI_API_KEY", "")
+	t.Setenv("YGG_THEME", "")
+	if err := config.Save(config.Config{AIAPIKey: "keep-secret-key", Theme: "charm"}); err != nil {
+		t.Fatalf("seed config: %v", err)
+	}
+
+	m := setupLoadedTestModel()
+	if m.styles.theme.ID != "charm" {
+		t.Fatalf("expected initial theme 'charm', got %q", m.styles.theme.ID)
+	}
+
+	// Open theme modal with 'T'
+	updated, _ := m.Update(keyRune('T'))
+	m = updated.(Model)
+	if m.modal != modalTheme {
+		t.Fatalf("expected modalTheme after 'T', got %v", m.modal)
+	}
+
+	// Move down -> live preview changes theme
+	updated, _ = m.Update(keyRune('j'))
+	m = updated.(Model)
+	previewID := m.styles.theme.ID
+	if previewID == "charm" {
+		t.Fatalf("expected live preview to switch theme on 'j'")
+	}
+
+	// Cancel with Esc -> restores previous theme
+	updated, _ = m.Update(keySpecial(tea.KeyEscape))
+	m = updated.(Model)
+	if m.modal != modalNone || m.styles.theme.ID != "charm" {
+		t.Fatalf("expected modalNone and restored theme 'charm', got modal=%v theme=%q", m.modal, m.styles.theme.ID)
+	}
+
+	// Re-open, select previewID, confirm with Enter -> persists without wiping AIAPIKey
+	updated, _ = m.Update(keyRune('T'))
+	m = updated.(Model)
+	updated, _ = m.Update(keyRune('j'))
+	m = updated.(Model)
+	updated, _ = m.Update(keySpecial(tea.KeyEnter))
+	m = updated.(Model)
+	if m.modal != modalNone || m.styles.theme.ID != previewID {
+		t.Fatalf("expected theme %q applied and modal closed", previewID)
+	}
+
+	cfg, err := config.Load()
+	if err != nil {
+		t.Fatalf("config.Load: %v", err)
+	}
+	if cfg.Theme != previewID || cfg.AIAPIKey != "keep-secret-key" {
+		t.Fatalf("expected persisted theme=%q and preserved AIAPIKey, got %+v", previewID, cfg)
+	}
+}
+
+func TestMouseWheel_LeftListThrottlesBurstToSingleStep(t *testing.T) {
+	m := setupLoadedTestModel()
+	var files []git.FileStatus
+	for i := 0; i < 12; i++ {
+		files = append(files, git.FileStatus{Path: fmt.Sprintf("f%02d.go", i), IsUnstaged: true, WorkStatus: 'M'})
+	}
+	m.files = files
+
+	// Single mouse wheel click emits a burst of 5 events within <40ms -> moves exactly 1 row
+	for i := 0; i < 5; i++ {
+		updated, _ := m.Update(tea.MouseWheelMsg{X: 5, Y: 10, Button: tea.MouseWheelDown})
+		m = updated.(Model)
+	}
+	if m.fileIdx != 1 {
+		t.Fatalf("expected fileIdx=1 after 5-event click burst, got %d", m.fileIdx)
+	}
+
+	// Next fast click (>=50ms later) with 5-event burst -> moves exactly 1 more row
+	m.lastListWheelAt = time.Now().Add(-60 * time.Millisecond)
+	for i := 0; i < 5; i++ {
+		updated, _ := m.Update(tea.MouseWheelMsg{X: 5, Y: 10, Button: tea.MouseWheelDown})
+		m = updated.(Model)
+	}
+	if m.fileIdx != 2 {
+		t.Fatalf("expected fileIdx=2 after second click burst, got %d", m.fileIdx)
+	}
+
+	// Immediate direction reversal -> moves back to 1 right away
+	updated, _ := m.Update(tea.MouseWheelMsg{X: 5, Y: 10, Button: tea.MouseWheelUp})
+	m = updated.(Model)
+	if m.fileIdx != 1 {
+		t.Fatalf("expected fileIdx=1 on immediate wheel reversal, got %d", m.fileIdx)
+	}
+}
+
+func TestMouseWheel_DebouncesDiffLoadAndDropsStaleDiffs(t *testing.T) {
+	m := setupLoadedTestModel()
+	m.diffText = "current"
+
+	prevSeq := m.diffReqSeq
+	updated, cmd := m.Update(tea.MouseWheelMsg{X: 5, Y: 10, Button: tea.MouseWheelDown})
+	m = updated.(Model)
+	if m.fileIdx != 1 || m.diffReqSeq != prevSeq+1 || cmd == nil {
+		t.Fatalf("expected fileIdx=1, incremented diffReqSeq, and debounce cmd; got idx=%d seq=%d cmd=%v", m.fileIdx, m.diffReqSeq, cmd != nil)
+	}
+
+	// Stale diff from earlier reqSeq must be ignored
+	updated, _ = m.Update(diffLoadedMsg{path: "main.go", diff: "stale-diff", reqSeq: m.diffReqSeq - 1})
+	m = updated.(Model)
+	if m.diffText == "stale-diff" {
+		t.Fatalf("expected stale diffLoadedMsg to be dropped")
+	}
+
+	// Stale debounce tick must return nil cmd
+	updated, staleCmd := m.Update(diffDebounceMsg{seq: m.diffReqSeq - 1})
+	m = updated.(Model)
+	if staleCmd != nil {
+		t.Fatalf("expected nil cmd for stale diffDebounceMsg")
+	}
+
+	// Matching debounce tick triggers git diff load cmd
+	updated, loadCmd := m.Update(diffDebounceMsg{seq: m.diffReqSeq})
+	_ = updated.(Model)
+	if loadCmd == nil {
+		t.Fatalf("expected non-nil load cmd for current diffDebounceMsg")
+	}
+}
+
+func TestStageFile_PreservesOrderAndCursorPosition(t *testing.T) {
+	m := setupLoadedTestModel()
+	updated, _ := m.Update(repoLoadedMsg{
+		state: git.RepoState{RepoName: "ygg", Kind: git.KindNormal, Branch: "main", ChangedCount: 4},
+		status: []git.FileStatus{
+			{Path: "z.go", IsUnstaged: true, WorkStatus: 'M'},
+			{Path: "m.go", IsUntracked: true, IndexStatus: '?', WorkStatus: '?'},
+			{Path: "a.go", IsUnstaged: true, WorkStatus: 'M'},
+			{Path: "b.go", IsUntracked: true, IndexStatus: '?', WorkStatus: '?'},
+		},
+	})
+	m = updated.(Model)
+
+	wantOrder := []string{"a.go", "z.go", "b.go", "m.go"}
+	for i, want := range wantOrder {
+		if m.files[i].Path != want {
+			t.Fatalf("initial grouped order[%d] = %q, want %q (full=%+v)", i, m.files[i].Path, want, m.files)
+		}
+	}
+
+	// Stage new file b.go (index 2) -> stays in new-files group at index 2
+	m.fileIdx = 2
+	updated, _ = m.Update(repoLoadedMsg{
+		state: git.RepoState{RepoName: "ygg", Kind: git.KindNormal, Branch: "main", ChangedCount: 4, StagedCount: 1},
+		status: []git.FileStatus{
+			{Path: "b.go", IsStaged: true, IndexStatus: 'A'},
+			{Path: "z.go", IsUnstaged: true, WorkStatus: 'M'},
+			{Path: "a.go", IsUnstaged: true, WorkStatus: 'M'},
+			{Path: "m.go", IsUntracked: true, IndexStatus: '?', WorkStatus: '?'},
+		},
+	})
+	m = updated.(Model)
+
+	for i, want := range wantOrder {
+		if m.files[i].Path != want {
+			t.Fatalf("after staging new file, order[%d] = %q, want %q", i, m.files[i].Path, want)
+		}
+	}
+	if m.fileIdx != 2 {
+		t.Fatalf("expected b.go to stay selected at index 2, got %d", m.fileIdx)
+	}
+
+	// Stage modified file a.go (index 0) -> stays at index 0
+	m.fileIdx = 0
+	updated, _ = m.Update(repoLoadedMsg{
+		state: git.RepoState{RepoName: "ygg", Kind: git.KindNormal, Branch: "main", ChangedCount: 4, StagedCount: 2},
+		status: []git.FileStatus{
+			{Path: "a.go", IsStaged: true, IndexStatus: 'M'},
+			{Path: "b.go", IsStaged: true, IndexStatus: 'A'},
+			{Path: "z.go", IsUnstaged: true, WorkStatus: 'M'},
+			{Path: "m.go", IsUntracked: true, IndexStatus: '?', WorkStatus: '?'},
+		},
+	})
+	m = updated.(Model)
+	if m.files[0].Path != "a.go" || m.fileIdx != 0 {
+		t.Fatalf("expected a.go to stay at index 0, got idx=%d files=%+v", m.fileIdx, m.files)
+	}
+}
+
+func TestHelpKeyH_OpensAndClosesGuideModal(t *testing.T) {
+	m := setupLoadedTestModel()
+
+	updated, _ := m.Update(keyRune('h'))
+	m = updated.(Model)
+	if m.modal != modalHelp {
+		t.Fatalf("expected modalHelp after 'h', got %v", m.modal)
+	}
+
+	rendered := ansiSeqRe.ReplaceAllString(m.renderHelpModal(), "")
+	for _, want := range []string{"Geral & Navegacao", "Alteracoes & Diff", "Branch", "Conflitos", "Espaco / s"} {
+		if !strings.Contains(rendered, want) {
+			t.Errorf("help guide missing %q:\n%s", want, rendered)
+		}
+	}
+
+	// Narrow 80x24 layout stacks cleanly and supports vertical scrolling with j/k
+	updated, _ = m.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
+	m = updated.(Model)
+	updated, _ = m.Update(keyRune('j'))
+	m = updated.(Model)
+	if m.helpViewport.YOffset() == 0 {
+		t.Fatalf("expected helpViewport to scroll down on 'j' in 80x24")
+	}
+
+	updated, _ = m.Update(keyRune('h'))
+	m = updated.(Model)
+	if m.modal != modalNone {
+		t.Fatalf("expected modalNone after closing help with 'h', got %v", m.modal)
+	}
+}
+
+func TestLeftPaneHints_NoEllipsisAtStandardWidths(t *testing.T) {
+	m := setupLoadedTestModel()
+	m.stashes = []git.StashEntry{{Index: 0, Ref: "stash@{0}", Message: "wip", RelativeDate: "1m"}}
+
+	for _, w := range []int{34, 42} {
+		checks := map[string]string{
+			"files":    ansiSeqRe.ReplaceAllString(m.renderFileList(w, 10), ""),
+			"branches": ansiSeqRe.ReplaceAllString(m.renderBranchList(w, 10), ""),
+			"commits":  ansiSeqRe.ReplaceAllString(m.renderCommitList(w, 10), ""),
+			"stashes":  ansiSeqRe.ReplaceAllString(m.renderStashList(w, 10), ""),
+		}
+		for name, out := range checks {
+			lines := strings.Split(out, "\n")
+			hintLine := lines[len(lines)-1]
+			if !strings.Contains(hintLine, "h:help") {
+				t.Errorf("%s width %d: expected 'h:help' in hint line %q", name, w, hintLine)
+			}
+			if strings.Contains(hintLine, "...") {
+				t.Errorf("%s width %d: unexpected ellipsis in hint line %q", name, w, hintLine)
+			}
+		}
 	}
 }

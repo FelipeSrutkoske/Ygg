@@ -29,6 +29,7 @@ type keyMap struct {
 	Discard            key.Binding
 	ViewDiff           key.Binding
 	ToggleDiffMode     key.Binding
+	ToggleFullFile     key.Binding
 	NextHunk           key.Binding
 	PrevHunk           key.Binding
 	RevertCommit       key.Binding
@@ -40,12 +41,14 @@ type keyMap struct {
 	AbortOp            key.Binding
 	KeepOurs           key.Binding
 	AcceptTheirs       key.Binding
+	KeepBoth           key.Binding
 	OpenEditor         key.Binding
 	Filter             key.Binding
 	Fetch              key.Binding
 	Pull               key.Binding
 	Push               key.Binding
 	Refresh            key.Binding
+	Theme              key.Binding
 	ConfigureAPIKey    key.Binding
 	Help               key.Binding
 	Quit               key.Binding
@@ -83,11 +86,11 @@ func defaultKeyMap() keyMap {
 		),
 		Tab1: key.NewBinding(
 			key.WithKeys("1"),
-			key.WithHelp("1", "aba Branches"),
+			key.WithHelp("1", "aba Alterações"),
 		),
 		Tab2: key.NewBinding(
 			key.WithKeys("2"),
-			key.WithHelp("2", "aba Alterações"),
+			key.WithHelp("2", "aba Branch"),
 		),
 		Tab3: key.NewBinding(
 			key.WithKeys("3"),
@@ -157,6 +160,10 @@ func defaultKeyMap() keyMap {
 			key.WithKeys("l"),
 			key.WithHelp("l", "lado a lado / unificado"),
 		),
+		ToggleFullFile: key.NewBinding(
+			key.WithKeys("a"),
+			key.WithHelp("a", "arquivo completo / focado"),
+		),
 		NextHunk: key.NewBinding(
 			key.WithKeys("n"),
 			key.WithHelp("n", "próximo hunk"),
@@ -178,12 +185,12 @@ func defaultKeyMap() keyMap {
 			key.WithHelp("b", "alternar HEAD / branch"),
 		),
 		CommitPrevFile: key.NewBinding(
-			key.WithKeys("left", "h"),
-			key.WithHelp("←/h", "arquivo ant. do commit"),
+			key.WithKeys("left"),
+			key.WithHelp("←", "arquivo ant. do commit"),
 		),
 		CommitNextFile: key.NewBinding(
-			key.WithKeys("right", "l"),
-			key.WithHelp("→/l", "próx. arquivo do commit"),
+			key.WithKeys("right"),
+			key.WithHelp("→", "próx. arquivo do commit"),
 		),
 		ContinueOp: key.NewBinding(
 			key.WithKeys("C"),
@@ -195,11 +202,15 @@ func defaultKeyMap() keyMap {
 		),
 		KeepOurs: key.NewBinding(
 			key.WithKeys("1"),
-			key.WithHelp("1", "manter nossos (ours)"),
+			key.WithHelp("1", "manter sua versão"),
 		),
 		AcceptTheirs: key.NewBinding(
 			key.WithKeys("2"),
-			key.WithHelp("2", "aceitar deles (theirs)"),
+			key.WithHelp("2", "aceitar versão recebida"),
+		),
+		KeepBoth: key.NewBinding(
+			key.WithKeys("3"),
+			key.WithHelp("3", "manter ambas versões"),
 		),
 		OpenEditor: key.NewBinding(
 			key.WithKeys("e"),
@@ -225,13 +236,17 @@ func defaultKeyMap() keyMap {
 			key.WithKeys("R", "f5", "ctrl+r"),
 			key.WithHelp("R/F5", "atualizar"),
 		),
+		Theme: key.NewBinding(
+			key.WithKeys("T"),
+			key.WithHelp("T", "escolher tema"),
+		),
 		ConfigureAPIKey: key.NewBinding(
 			key.WithKeys("ctrl+k"),
 			key.WithHelp("Ctrl+K", "chave de API"),
 		),
 		Help: key.NewBinding(
-			key.WithKeys("?"),
-			key.WithHelp("?", "ajuda"),
+			key.WithKeys("?", "h"),
+			key.WithHelp("h/?", "ajuda / atalhos"),
 		),
 		Quit: key.NewBinding(
 			key.WithKeys("q", "ctrl+c"),
@@ -248,8 +263,8 @@ func (k keyMap) FullHelp() [][]key.Binding {
 	return [][]key.Binding{
 		{k.Up, k.Down, k.Top, k.Bottom, k.PageUp, k.PageDown, k.NextTab, k.Filter},
 		{k.Switch, k.ToggleRemotes, k.NewBranch, k.RenameBranch, k.DeleteBranch, k.MergeBranch, k.RebaseBranch},
-		{k.Stage, k.StageAll, k.Commit, k.Stash, k.ApplyStash, k.Discard, k.ViewDiff, k.ToggleDiffMode, k.NextHunk, k.PrevHunk, k.OpenEditor},
-		{k.RevertCommit, k.CherryPick, k.ToggleCommitBranch, k.CommitPrevFile, k.CommitNextFile, k.ContinueOp, k.AbortOp, k.KeepOurs, k.AcceptTheirs},
-		{k.Fetch, k.Pull, k.Push, k.Refresh, k.ConfigureAPIKey, k.Help, k.Quit},
+		{k.Stage, k.StageAll, k.Commit, k.Stash, k.ApplyStash, k.Discard, k.ViewDiff, k.ToggleDiffMode, k.ToggleFullFile, k.NextHunk, k.PrevHunk, k.OpenEditor},
+		{k.RevertCommit, k.CherryPick, k.ToggleCommitBranch, k.CommitPrevFile, k.CommitNextFile, k.ContinueOp, k.AbortOp, k.KeepOurs, k.AcceptTheirs, k.KeepBoth},
+		{k.Fetch, k.Pull, k.Push, k.Refresh, k.Theme, k.ConfigureAPIKey, k.Help, k.Quit},
 	}
 }

@@ -19,12 +19,17 @@ func (m Model) View() tea.View {
 		v := tea.NewView("Carregando Ygg...")
 		v.AltScreen = true
 		v.ReportFocus = true
+		v.MouseMode = tea.MouseModeCellMotion
 		return v
 	}
 
 	var content string
 	if m.modal == modalDiffView {
 		content = m.renderDiffModal()
+	} else if m.modal == modalConflictResolver {
+		content = m.renderConflictResolverModal()
+	} else if m.modal == modalHelp {
+		content = m.renderHelpModal()
 	} else if m.modal != modalNone {
 		content = m.renderModal()
 	} else if m.state.Kind == git.KindNotARepo && !m.loading {
@@ -36,6 +41,7 @@ func (m Model) View() tea.View {
 	v := tea.NewView(content)
 	v.AltScreen = true
 	v.ReportFocus = true
+	v.MouseMode = tea.MouseModeCellMotion
 	return v
 }
 
@@ -64,6 +70,11 @@ func (m *Model) resizeViewport() {
 	}
 	m.diffModalViewport.SetWidth(max(32, modalW-4))
 	m.diffModalViewport.SetHeight(max(4, modalH-6-extraModalLines))
+
+	helpW := max(40, min(m.width-4, 100))
+	helpH := max(10, min(m.height-2, 34))
+	m.helpViewport.SetWidth(max(32, helpW-4))
+	m.helpViewport.SetHeight(max(4, helpH-6))
 }
 
 func (m *Model) paneDimensions() (leftW, leftH, rightW, rightH int) {
@@ -79,7 +90,7 @@ func (m *Model) paneDimensions() (leftW, leftH, rightW, rightH int) {
 		return
 	}
 
-	leftW = max(34, m.width*38/100)
+	leftW = min(46, max(32, m.width*32/100))
 	rightW = max(30, m.width-leftW)
 	leftH = bodyH
 	rightH = bodyH
@@ -107,9 +118,15 @@ func (m *Model) syncRightPane() {
 		}
 		f := files[m.fileIdx]
 		if f.IsConflicted {
-			m.viewport.SetContent(m.renderConflictDiff(m.diffText, vpW))
+			m.viewport.SetContent(m.renderConflictPreview(m.diffText, vpW))
 		} else {
-			m.viewport.SetContent(renderVSCodeUnifiedDiff(m.diffText, vpW, m.styles))
+			rendered, _ := renderDiffUnified(m.diffText, vpW, diffRenderOpts{
+				filename:     f.Path,
+				activeHunk:   -1,
+				fullFile:     m.fullFileDiff,
+				activeChange: -1,
+			}, m.styles)
+			m.viewport.SetContent(rendered)
 		}
 		m.viewport.GotoTop()
 
@@ -124,7 +141,19 @@ func (m *Model) syncRightPane() {
 			m.viewport.GotoTop()
 			return
 		}
-		m.viewport.SetContent(renderVSCodeUnifiedDiff(m.commitDiffText, vpW, m.styles))
+		commitFilename := ""
+		commitFull := false
+		if m.commitFileIdx > 0 && m.commitFileIdx <= len(m.commitFiles) {
+			commitFilename = m.commitFiles[m.commitFileIdx-1].Path
+			commitFull = m.fullFileDiff
+		}
+		rendered, _ := renderDiffUnified(m.commitDiffText, vpW, diffRenderOpts{
+			filename:     commitFilename,
+			activeHunk:   -1,
+			fullFile:     commitFull,
+			activeChange: -1,
+		}, m.styles)
+		m.viewport.SetContent(rendered)
 		m.viewport.GotoTop()
 
 	case tabStashes:
@@ -147,7 +176,7 @@ func (m *Model) syncDiffModal() {
 	m.syncDiffModalWithScroll(false)
 }
 
-func (m *Model) syncDiffModalWithScroll(scrollToHunk bool) {
+func (m *Model) syncDiffModalWithScroll(scrollToTarget bool) {
 	m.resizeViewport()
 	vpW := max(16, m.diffModalViewport.Width())
 
@@ -160,7 +189,7 @@ func (m *Model) syncDiffModalWithScroll(scrollToHunk bool) {
 		}
 		f := files[m.fileIdx]
 		if f.IsConflicted {
-			m.diffModalViewport.SetContent(m.renderConflictDiff(m.diffText, vpW))
+			m.diffModalViewport.SetContent(m.renderConflictPreview(m.diffText, vpW))
 			return
 		}
 		parsed := parseUnifiedDiff(m.diffText)
@@ -171,19 +200,38 @@ func (m *Model) syncDiffModalWithScroll(scrollToHunk bool) {
 		} else if m.activeHunkIdx < 0 {
 			m.activeHunkIdx = 0
 		}
+		if len(parsed.changeBlocks) == 0 {
+			m.activeChangeIdx = 0
+		} else if m.activeChangeIdx >= len(parsed.changeBlocks) {
+			m.activeChangeIdx = len(parsed.changeBlocks) - 1
+		} else if m.activeChangeIdx < 0 {
+			m.activeChangeIdx = 0
+		}
+
 		activeHunk := m.activeHunkIdx
+		activeChange := m.activeChangeIdx
 		if len(parsed.hunks) == 0 || f.IsUntracked {
 			activeHunk = -1
+		}
+		if len(parsed.changeBlocks) == 0 || f.IsUntracked {
+			activeChange = -1
+		}
+
+		opts := diffRenderOpts{
+			filename:     f.Path,
+			activeHunk:   activeHunk,
+			fullFile:     m.fullFileDiff,
+			activeChange: activeChange,
 		}
 		var rendered string
 		var offset int
 		if m.sideBySideDiff {
-			rendered, offset = renderVSCodeSideBySideDiffHunk(m.diffText, vpW, activeHunk, m.styles)
+			rendered, offset = renderDiffSideBySide(m.diffText, vpW, opts, m.styles)
 		} else {
-			rendered, offset = renderVSCodeUnifiedDiffHunk(m.diffText, vpW, activeHunk, m.styles)
+			rendered, offset = renderDiffUnified(m.diffText, vpW, opts, m.styles)
 		}
 		m.diffModalViewport.SetContent(rendered)
-		if scrollToHunk && activeHunk >= 0 {
+		if scrollToTarget && ((m.fullFileDiff && activeChange >= 0) || (!m.fullFileDiff && activeHunk >= 0)) {
 			m.diffModalViewport.SetYOffset(max(0, offset-1))
 		}
 
@@ -193,11 +241,25 @@ func (m *Model) syncDiffModalWithScroll(scrollToHunk bool) {
 			m.diffModalViewport.SetContent(m.styles.emptyState.Render("Nenhum commit selecionado."))
 			return
 		}
-		if m.sideBySideDiff {
-			m.diffModalViewport.SetContent(renderVSCodeSideBySideDiff(m.commitDiffText, vpW, m.styles))
-		} else {
-			m.diffModalViewport.SetContent(renderVSCodeUnifiedDiff(m.commitDiffText, vpW, m.styles))
+		commitFilename := ""
+		commitFull := false
+		if m.commitFileIdx > 0 && m.commitFileIdx <= len(m.commitFiles) {
+			commitFilename = m.commitFiles[m.commitFileIdx-1].Path
+			commitFull = m.fullFileDiff
 		}
+		opts := diffRenderOpts{
+			filename:     commitFilename,
+			activeHunk:   -1,
+			fullFile:     commitFull,
+			activeChange: -1,
+		}
+		var rendered string
+		if m.sideBySideDiff {
+			rendered, _ = renderDiffSideBySide(m.commitDiffText, vpW, opts, m.styles)
+		} else {
+			rendered, _ = renderDiffUnified(m.commitDiffText, vpW, opts, m.styles)
+		}
+		m.diffModalViewport.SetContent(rendered)
 
 	case tabStashes:
 		stashes := m.visibleStashes()
@@ -302,7 +364,12 @@ func (m Model) renderHeader() string {
 		opBadge = "  " + m.styles.statusConflict.Render(m.state.ActiveOp.Label()+" (C:cont A:abort)")
 	}
 
-	left := m.styles.repoName.Render("Ygg :: "+truncateText(repo, 24)) + "  " + branchBadge + upstreamStr + syncStr + "  " + statusBadge + opBadge
+	stashBadge := ""
+	if len(m.stashes) > 0 {
+		stashBadge = "  " + m.styles.stashBadge.Render(fmt.Sprintf("Stashes: %d (4)", len(m.stashes)))
+	}
+
+	left := m.styles.repoName.Render("Ygg :: "+truncateText(repo, 24)) + "  " + branchBadge + upstreamStr + syncStr + "  " + statusBadge + stashBadge + opBadge
 	if m.loading {
 		left += "  " + m.spinner.View()
 	}
@@ -313,60 +380,51 @@ func (m Model) renderHeader() string {
 }
 
 func (m Model) renderTabsRow(innerW int) string {
-	changesLabelFull := "[2] Alteracoes"
-	changesLabelShort := "[2] Change"
-	changesLabelCompact := "[2]Change"
+	changesLabelFull := "[1] Alteracoes"
+	changesLabelMed := "[1] Alter"
+	changesLabelCompact := "[1]Alt"
 	if m.state.ConflictCount > 0 {
-		changesLabelFull = fmt.Sprintf("[2] Alteracoes (%d!)", m.state.ConflictCount)
-		changesLabelShort = fmt.Sprintf("[2] Change(%d!)", m.state.ConflictCount)
-		changesLabelCompact = fmt.Sprintf("[2]Change(%d!)", m.state.ConflictCount)
+		changesLabelFull = fmt.Sprintf("[1] Alteracoes (%d!)", m.state.ConflictCount)
+		changesLabelMed = fmt.Sprintf("[1] Alter(%d!)", m.state.ConflictCount)
+		changesLabelCompact = fmt.Sprintf("[1]Alt(%d!)", m.state.ConflictCount)
 	} else if len(m.files) > 0 {
-		changesLabelFull = fmt.Sprintf("[2] Alteracoes (%d)", len(m.files))
-		changesLabelShort = fmt.Sprintf("[2] Change(%d)", len(m.files))
-		changesLabelCompact = fmt.Sprintf("[2]Change(%d)", len(m.files))
+		changesLabelFull = fmt.Sprintf("[1] Alteracoes (%d)", len(m.files))
+		changesLabelMed = fmt.Sprintf("[1] Alter(%d)", len(m.files))
+		changesLabelCompact = fmt.Sprintf("[1]Alt(%d)", len(m.files))
 	}
 
-	stashesLabelFull := "[4] Stashes"
-	stashesLabelShort := "[4] Stash"
-	if len(m.stashes) > 0 {
-		stashesLabelFull = fmt.Sprintf("[4] Stashes (%d)", len(m.stashes))
-		stashesLabelShort = fmt.Sprintf("[4] Stash(%d)", len(m.stashes))
-	}
-
-	buildRow := func(l1, l2, l3, l4 string, compact bool) string {
+	buildRow := func(l1, l2, l3 string, compact bool) string {
 		active := m.styles.tabActive
 		inactive := m.styles.tabInactive
 		if compact {
 			active = active.Padding(0, 0)
 			inactive = inactive.Padding(0, 0)
 		}
-		t1, t2, t3, t4 := inactive.Render(l1), inactive.Render(l2), inactive.Render(l3), inactive.Render(l4)
+		t1, t2, t3 := inactive.Render(l1), inactive.Render(l2), inactive.Render(l3)
 		switch m.activeTab {
-		case tabBranches:
-			t1 = active.Render(l1)
 		case tabChanges:
+			t1 = active.Render(l1)
+		case tabBranches:
 			t2 = active.Render(l2)
 		case tabCommits:
 			t3 = active.Render(l3)
-		case tabStashes:
-			t4 = active.Render(l4)
 		}
-		return t1 + " " + t2 + " " + t3 + " " + t4
+		return t1 + " " + t2 + " " + t3
 	}
 
-	row := buildRow("[1] Branches", changesLabelFull, "[3] Historico", stashesLabelFull, false)
+	row := buildRow(changesLabelFull, "[2] Branches", "[3] Historico", false)
 	if lipgloss.Width(row) <= innerW {
 		return row
 	}
-	row = buildRow("[1] Branch", changesLabelShort, "[3] Hist", stashesLabelShort, false)
+	row = buildRow(changesLabelFull, "[2] Branch", "[3] Hist", false)
 	if lipgloss.Width(row) <= innerW {
 		return row
 	}
-	row = buildRow("[1]Br", changesLabelShort, "[3]Hist", "[4]Stash", true)
+	row = buildRow(changesLabelMed, "[2] Branch", "[3] Hist", true)
 	if lipgloss.Width(row) <= innerW {
 		return row
 	}
-	row = buildRow("[1]Br", changesLabelCompact, "[3]Hist", "[4]St", true)
+	row = buildRow(changesLabelCompact, "[2]Branch", "[3]Hist", true)
 	return clampSingleLine(row, innerW)
 }
 
@@ -377,7 +435,12 @@ func (m Model) renderLeftPane(w, h int) string {
 	tabsRow := m.renderTabsRow(innerW)
 	headerLines := []string{
 		tabsRow,
-		m.styles.itemMuted.Render(strings.Repeat("-", innerW)),
+		m.styles.itemMuted.Render(strings.Repeat("─", innerW)),
+	}
+
+	if m.activeTab == tabStashes {
+		stashBar := m.styles.stashBadge.Render(fmt.Sprintf("[4] Stashes (%d)", len(m.stashes))) + " " + m.styles.itemMuted.Render("1-3:voltar")
+		headerLines = append(headerLines, clampSingleLine(stashBar, innerW))
 	}
 
 	if m.filtering {
@@ -465,11 +528,10 @@ func (m Model) renderBranchList(w, h int) string {
 	}
 
 	if showHint {
-		remoteState := "off"
-		if m.includeRemote {
-			remoteState = "on"
+		hint := "Enter:trocar  n:nova  h:help"
+		if w >= 37 {
+			hint = "Enter:trocar  n:nova  m:merge  h:help"
 		}
-		hint := fmt.Sprintf("Enter:trocar  n:nova  M:renomear  d:excluir  m:merge  B:rebase  r:rem(%s)", remoteState)
 		lines = append(lines, clampSingleLine(m.styles.itemMuted.Render(truncateText(hint, w)), w))
 	}
 	return strings.Join(lines, "\n")
@@ -524,7 +586,10 @@ func (m Model) renderFileList(w, h int) string {
 	}
 
 	if showHint {
-		hint := "Espaco/s:stage  Enter/d:diff  c:commit  z:stash  x:descartar"
+		hint := "s:stage  c:commit  h:help"
+		if w >= 37 {
+			hint = "s:stage  Enter:diff  c:commit  h:help"
+		}
 		lines = append(lines, clampSingleLine(m.styles.itemMuted.Render(truncateText(hint, w)), w))
 	}
 	return strings.Join(lines, "\n")
@@ -599,17 +664,10 @@ func (m Model) renderCommitList(w, h int) string {
 	}
 
 	if showHint {
-		refLabel := "HEAD"
-		if m.historyCustomRef != "" {
-			refLabel = m.historyCustomRef
-		}
-		moreSuffix := ""
+		hint := "Enter:diff  ←/→:arq  h:help"
 		if m.loadingMoreCommits {
-			moreSuffix = "  (carregando...)"
-		} else if m.commitsHasMore && m.filterQuery == "" {
-			moreSuffix = "  (j/G:+)"
+			hint = "Enter:diff  carregando...  h:help"
 		}
-		hint := fmt.Sprintf("Enter/d:diff  ←/→:arq  v:revert  y:cherry-pick  b:%s%s", refLabel, moreSuffix)
 		lines = append(lines, clampSingleLine(m.styles.itemMuted.Render(truncateText(hint, w)), w))
 	}
 	return strings.Join(lines, "\n")
@@ -674,7 +732,10 @@ func (m Model) renderStashList(w, h int) string {
 	}
 
 	if showHint {
-		hint := "Enter/d:diff  a:apply  p:pop  x:drop  n:novo stash  /:filtro"
+		hint := "p:pop  x:drop  h:help"
+		if w >= 30 {
+			hint = "p:pop  a:apply  x:drop  h:help"
+		}
 		lines = append(lines, clampSingleLine(m.styles.itemMuted.Render(truncateText(hint, w)), w))
 	}
 	return strings.Join(lines, "\n")
@@ -718,6 +779,7 @@ func (m Model) renderRightPane(w, h int) string {
 	innerH := max(3, h-2)
 
 	var title string
+	var styledHeader string
 	var subBar string
 
 	switch m.activeTab {
@@ -734,14 +796,35 @@ func (m Model) renderRightPane(w, h int) string {
 		if len(files) > 0 {
 			f := files[m.fileIdx]
 			if f.IsConflicted {
-				title = "Conflito: " + f.Path
-				barText := truncateText("[1] Manter nossos (ours)   [2] Aceitar deles (theirs)   [e] Abrir no $EDITOR", max(1, innerW-2))
+				styledHeader = clampSingleLine(
+					m.styles.statusConflict.Render("CONFLITO")+" "+m.styles.repoName.Render(truncateText(f.Path, max(8, innerW-12))),
+					innerW,
+				)
+				barText := truncateText("Enter: abrir Resolvedor de Conflitos   e: $EDITOR", max(1, innerW-2))
 				subBar = clampSingleLine(m.styles.conflictBar.Width(innerW).Render(barText), innerW)
 			} else {
-				title = "Diff: " + f.Path + "  (Enter/d para tela cheia estilo VS Code)"
+				var modePill string
+				if m.fullFileDiff {
+					modePill = m.styles.diffHeaderMode.Render("Arquivo Completo")
+				} else {
+					modePill = m.styles.diffModeBadge.Render("Focado")
+				}
+				hint := m.styles.itemMuted.Render("a:alternar · Enter:tela cheia")
+				rightW := lipgloss.Width(modePill) + 1 + lipgloss.Width(hint)
+				if innerW-rightW < 16 {
+					hint = ""
+					rightW = lipgloss.Width(modePill)
+				}
+				fileMaxW := max(8, innerW-rightW-4)
+				filePill := m.styles.diffHeaderFile.Render(truncateText(f.Path, fileMaxW))
+				row := filePill + " " + modePill
+				if hint != "" {
+					row += " " + hint
+				}
+				styledHeader = clampSingleLine(row, innerW)
 			}
 		} else {
-			title = "Visualizacao"
+			title = "Visualizacao de Diff"
 		}
 
 	case tabCommits:
@@ -766,7 +849,10 @@ func (m Model) renderRightPane(w, h int) string {
 		}
 	}
 
-	header := clampSingleLine(m.styles.repoName.Render(truncateText(title, innerW)), innerW)
+	header := styledHeader
+	if header == "" {
+		header = clampSingleLine(m.styles.repoName.Render(truncateText(title, innerW)), innerW)
+	}
 	parts := []string{header}
 	if subBar != "" {
 		parts = append(parts, subBar)
@@ -814,46 +900,6 @@ func (m Model) renderCommitLog(width int) string {
 	return strings.Join(lines, "\n")
 }
 
-func (m Model) renderConflictDiff(raw string, width int) string {
-	width = max(16, width)
-	if strings.TrimSpace(raw) == "" {
-		return clampSingleLine(m.styles.emptyState.Render("Arquivo em conflito vazio ou binario."), width)
-	}
-
-	const (
-		secNormal = iota
-		secOurs
-		secTheirs
-	)
-
-	section := secNormal
-	rawLines := strings.Split(raw, "\n")
-	out := make([]string, 0, len(rawLines))
-	for _, rawLine := range rawLines {
-		line := sanitizeDiffText(rawLine)
-		var rendered string
-		switch {
-		case strings.HasPrefix(line, "<<<<<<<"):
-			section = secOurs
-			rendered = m.styles.conflictOurs.Render(fitRunesWidth(line+"  [NOSSOS / OURS]", width))
-		case strings.HasPrefix(line, "======="):
-			section = secTheirs
-			rendered = m.styles.conflictSep.Render(fitRunesWidth(line, width))
-		case strings.HasPrefix(line, ">>>>>>>"):
-			section = secNormal
-			rendered = m.styles.conflictTheirs.Render(fitRunesWidth(line+"  [DELES / THEIRS]", width))
-		case section == secOurs:
-			rendered = m.styles.diffAddLine.Render(fitRunesWidth("| "+line, width))
-		case section == secTheirs:
-			rendered = m.styles.conflictTheirs.Render(fitRunesWidth("| "+line, width))
-		default:
-			rendered = m.styles.itemNormal.Render(fitRunesWidth(line, width))
-		}
-		out = append(out, clampSingleLine(rendered, width))
-	}
-	return strings.Join(out, "\n")
-}
-
 func (m Model) renderFooter() string {
 	maxW := max(20, m.width)
 
@@ -863,7 +909,7 @@ func (m Model) renderFooter() string {
 	} else if m.status != "" {
 		top = m.styles.bannerInfo.Render(truncateText(m.status, maxW))
 	} else {
-		top = m.styles.footer.Render(truncateText("f:fetch  p:pull  P:push  R:atualizar  /:filtrar  Enter/d:diff  Tab/1-4:abas  Ctrl+K:API  ?:ajuda  q:sair", maxW))
+		top = m.styles.footer.Render(truncateText("f:fetch  p:pull  P:push  T:temas  h:help  q:sair", maxW))
 	}
 
 	cmdStr := m.lastGitCmd
@@ -893,18 +939,23 @@ func (m Model) renderDiffModal() string {
 		if len(files) > 0 {
 			f := files[m.fileIdx]
 			badge, _ := m.fileBadge(f)
-			title = fmt.Sprintf("Visualizador de Diff (VS Code) :: %s %s (%d/%d)", badge, f.Path, m.fileIdx+1, len(files))
+			title = fmt.Sprintf("Visualizador de Diff :: %s %s (%d/%d)", badge, f.Path, m.fileIdx+1, len(files))
 			if !f.IsConflicted && !f.IsUntracked {
 				parsed := parseUnifiedDiff(m.diffText)
-				if len(parsed.hunks) > 0 {
+				if m.fullFileDiff {
+					if len(parsed.changeBlocks) > 0 {
+						idx := min(max(0, m.activeChangeIdx), len(parsed.changeBlocks)-1)
+						hunkInfo = fmt.Sprintf("  Alteracao %d/%d", idx+1, len(parsed.changeBlocks))
+					}
+				} else if len(parsed.hunks) > 0 {
 					idx := min(max(0, m.activeHunkIdx), len(parsed.hunks)-1)
-					hunkInfo = fmt.Sprintf("  Hunk %d/%d", idx+1, len(parsed.hunks))
+					hunkInfo = fmt.Sprintf("  Trecho %d/%d", idx+1, len(parsed.hunks))
 				}
 			}
 		} else {
 			title = "Visualizador de Diff"
 		}
-		controls = "l:lado/unif  n/N:hunk  Espaco/s:stage hunk  S:stage arq  x:desc hunk  [/]:arq  e:$EDITOR  Esc/q:fechar"
+		controls = "l:lado/unif  a:arq completo  n/N:proximo  Espaco/s:stage trecho  S:stage arq  [/]:arq  e:$EDITOR  Esc/q:fechar"
 
 	case tabCommits:
 		commits := m.visibleCommits()
@@ -917,7 +968,7 @@ func (m Model) renderDiffModal() string {
 		} else {
 			title = "Visualizador de Commit"
 		}
-		controls = "l:lado/unif  f/F:arq commit  j/k:rolar  [/]:commit ant/prox  Esc/q:fechar"
+		controls = "l:lado/unif  a:arq completo  f/F:arq commit  j/k:rolar  [/]:commit ant/prox  Esc/q:fechar"
 
 	case tabStashes:
 		stashes := m.visibleStashes()
@@ -934,8 +985,12 @@ func (m Model) renderDiffModal() string {
 	if m.sideBySideDiff {
 		modeText = "[Lado a Lado]"
 	}
+	scopeText := "[Focado]"
+	if m.fullFileDiff && (m.activeTab == tabChanges || (m.activeTab == tabCommits && m.commitFileIdx > 0)) {
+		scopeText = "[Arquivo Completo]"
+	}
 	pct := int(m.diffModalViewport.ScrollPercent() * 100)
-	statusTag := fmt.Sprintf("%s%s  %d%%", modeText, hunkInfo, pct)
+	statusTag := fmt.Sprintf("%s %s%s  %d%%", modeText, scopeText, hunkInfo, pct)
 
 	headerLine := clampSingleLine(
 		m.styles.modalTitle.Render(truncateText(title, max(12, innerW-lipgloss.Width(statusTag)-2)))+"  "+m.styles.aheadBehind.Render(statusTag),
@@ -944,14 +999,14 @@ func (m Model) renderDiffModal() string {
 
 	parts := []string{
 		headerLine,
-		m.styles.itemMuted.Render(strings.Repeat("-", innerW)),
+		m.styles.itemMuted.Render(strings.Repeat("─", innerW)),
 	}
 	if commitFileBar != "" {
 		parts = append(parts, commitFileBar)
 	}
 	parts = append(parts,
 		m.diffModalViewport.View(),
-		m.styles.itemMuted.Render(strings.Repeat("-", innerW)),
+		m.styles.itemMuted.Render(strings.Repeat("─", innerW)),
 		clampSingleLine(m.styles.itemMuted.Render(truncateText(controls, innerW)), innerW),
 	)
 
@@ -965,9 +1020,9 @@ func (m Model) renderModal() string {
 	var body string
 	switch m.modal {
 	case modalHelp:
-		body = m.styles.modalTitle.Render("Atalhos do Ygg") + "\n\n" +
-			m.help.FullHelpView(m.keys.FullHelp()) + "\n\n" +
-			m.styles.itemMuted.Render("Pressione Esc, ? ou Enter para fechar")
+		body = m.styles.modalTitle.Render("Guia de Atalhos do Ygg") + "\n\n" +
+			m.renderHelpGuideContent(max(38, min(m.width-10, 84))) + "\n\n" +
+			m.styles.itemMuted.Render("Pressione Esc, h, ? ou Enter para fechar")
 
 	case modalCreateBranch:
 		body = m.styles.modalTitle.Render("Criar nova branch") + "\n\n" +
@@ -1062,6 +1117,32 @@ func (m Model) renderModal() string {
 			fmt.Sprintf("Aplicar o commit '%s' na branch atual?", m.modalTarget) + "\n\n" +
 			m.styles.itemMuted.Render("Enter/s: aplicar   Esc/n: cancelar")
 
+	case modalTheme:
+		themes := availableThemes()
+		maxVis := max(5, min(len(themes), max(5, m.height-10)))
+		start, end := visibleWindow(m.themeIdx, len(themes), maxVis)
+		var rows []string
+		for i := start; i < end; i++ {
+			th := themes[i]
+			marker := "  "
+			if i == m.themeIdx {
+				marker = "▶ "
+			}
+			swatches := lipgloss.NewStyle().Foreground(th.Accent).Render("●") +
+				lipgloss.NewStyle().Foreground(th.Success).Render("●") +
+				lipgloss.NewStyle().Foreground(th.Info).Render("●")
+			label := fmt.Sprintf("%s%-16s  %s", marker, th.Name, th.Description)
+			if i == m.themeIdx {
+				rows = append(rows, swatches+" "+m.styles.modalOptionSel.Render(label))
+			} else {
+				rows = append(rows, swatches+" "+m.styles.modalOption.Render(label))
+			}
+		}
+		title := fmt.Sprintf("Escolher Tema (%d/%d) — pre-visualizacao ao vivo", m.themeIdx+1, len(themes))
+		body = m.styles.modalTitle.Render(title) + "\n\n" +
+			strings.Join(rows, "\n") + "\n\n" +
+			m.styles.itemMuted.Render("j/k: navegar e pre-visualizar   Enter: salvar   Esc: cancelar")
+
 	case modalStashSwitch:
 		opts := []string{
 			"[1] Fazer stash das alteracoes e trocar (recomendado)",
@@ -1083,6 +1164,152 @@ func (m Model) renderModal() string {
 	}
 
 	box := m.styles.modalBox.MaxWidth(max(40, m.width-6)).Render(body)
+	return lipgloss.Place(m.width, m.height, lipgloss.Center, lipgloss.Center, box)
+}
+
+func (m *Model) openHelpModal() {
+	m.modal = modalHelp
+	m.syncHelpModal()
+	m.helpViewport.GotoTop()
+}
+
+func (m *Model) syncHelpModal() {
+	m.resizeViewport()
+	vpW := max(32, m.helpViewport.Width())
+	m.helpViewport.SetContent(m.renderHelpGuideContent(vpW))
+}
+
+type helpEntry struct {
+	key  string
+	desc string
+}
+
+func (m Model) renderHelpSection(title string, entries []helpEntry, colW int) string {
+	const keyColW = 13
+	lines := []string{
+		clampSingleLine(m.styles.aheadBehind.Render(title), colW),
+		m.styles.itemMuted.Render(strings.Repeat("─", max(8, colW))),
+	}
+	descW := max(10, colW-keyColW-1)
+	for _, e := range entries {
+		kPadded := padRightDisplayWidth(e.key, keyColW)
+		dText := truncateText(e.desc, descW)
+		row := m.styles.commitHash.Render(kPadded) + " " + m.styles.itemNormal.Render(dText)
+		lines = append(lines, clampSingleLine(row, colW))
+	}
+	return strings.Join(lines, "\n")
+}
+
+func (m Model) renderHelpGuideContent(width int) string {
+	geral := []helpEntry{
+		{"1-4 / Tab", "Trocar de aba"},
+		{"j / k / ↑↓", "Navegar na lista"},
+		{"g / G", "Ir para inicio / fim"},
+		{"K / J", "Rolar painel direito"},
+		{"/", "Filtrar itens da aba"},
+		{"f / p / P", "Fetch / Pull / Push"},
+		{"T", "Escolher tema de cores"},
+		{"R / F5", "Atualizar repositorio"},
+		{"Ctrl+K", "Configurar chave de IA"},
+		{"h / ?", "Abrir / fechar guia"},
+		{"q / Ctrl+C", "Sair do Ygg"},
+	}
+	alteracoes := []helpEntry{
+		{"Espaco / s", "Stage / Unstage arquivo"},
+		{"S", "Stage / Unstage tudo"},
+		{"Enter / d", "Abrir diff tela cheia"},
+		{"a", "Arquivo completo / focado"},
+		{"l", "Lado a lado / Unificado"},
+		{"n / N", "Proximo / anterior trecho"},
+		{"c", "Fazer commit"},
+		{"z", "Guardar em stash"},
+		{"x", "Descartar alteracoes"},
+		{"e", "Abrir no $EDITOR"},
+	}
+	branches := []helpEntry{
+		{"Enter", "Trocar para a branch"},
+		{"n", "Criar nova branch"},
+		{"M / F2", "Renomear branch"},
+		{"m", "Merge na branch atual"},
+		{"B", "Rebase sobre a branch"},
+		{"d", "Excluir branch"},
+		{"r", "Mostrar / ocultar remotas"},
+	}
+	historico := []helpEntry{
+		{"Enter / d", "Diff completo do commit"},
+		{"← / →", "Trocar arquivo do commit"},
+		{"v", "Reverter commit"},
+		{"y", "Cherry-pick do commit"},
+		{"b", "Alternar HEAD / branch"},
+		{"4 -> a", "Aplicar stash (mantem)"},
+		{"4 -> p / x", "Pop / Drop stash"},
+	}
+	conflitos := []helpEntry{
+		{"Enter", "Abrir Resolvedor (em [!])"},
+		{"1 / 2 / 3", "Sua / Recebida / Ambas"},
+		{"u", "Desfazer escolha do bloco"},
+		{"n / N", "Proximo / anterior conflito"},
+		{"A / T", "Marcar todos Sua / Recebida"},
+		{"Enter / s", "Salvar e preparar (git add)"},
+		{"C / A", "Continuar / abortar operacao"},
+	}
+
+	if width >= 82 {
+		colW := (width - 4) / 2
+		gap := "    "
+		row1 := lipgloss.JoinHorizontal(
+			lipgloss.Top,
+			lipgloss.NewStyle().Width(colW).Render(m.renderHelpSection("Geral & Navegacao", geral, colW)),
+			gap,
+			lipgloss.NewStyle().Width(colW).Render(m.renderHelpSection("Alteracoes & Diff [1]", alteracoes, colW)),
+		)
+		row2 := lipgloss.JoinHorizontal(
+			lipgloss.Top,
+			lipgloss.NewStyle().Width(colW).Render(m.renderHelpSection("Branch [2]", branches, colW)),
+			gap,
+			lipgloss.NewStyle().Width(colW).Render(m.renderHelpSection("Historico [3] & Stashes [4]", historico, colW)),
+		)
+		row3 := m.renderHelpSection("Resolucao de Conflitos", conflitos, width)
+		return strings.Join([]string{row1, "", row2, "", row3}, "\n")
+	}
+
+	return strings.Join([]string{
+		m.renderHelpSection("Geral & Navegacao", geral, width),
+		"",
+		m.renderHelpSection("Alteracoes & Diff [1]", alteracoes, width),
+		"",
+		m.renderHelpSection("Branch [2]", branches, width),
+		"",
+		m.renderHelpSection("Historico [3] & Stashes [4]", historico, width),
+		"",
+		m.renderHelpSection("Resolucao de Conflitos", conflitos, width),
+	}, "\n")
+}
+
+func (m Model) renderHelpModal() string {
+	modalW := max(40, min(m.width-4, 100))
+	modalH := max(10, min(m.height-2, 34))
+	innerW := max(32, modalW-4)
+	innerH := max(4, modalH-2)
+
+	pct := int(m.helpViewport.ScrollPercent() * 100)
+	statusTag := fmt.Sprintf("%d%%", pct)
+	headerLine := clampSingleLine(
+		m.styles.modalTitle.Render(truncateText("Guia de Atalhos do Ygg", max(12, innerW-lipgloss.Width(statusTag)-2)))+"  "+m.styles.aheadBehind.Render(statusTag),
+		innerW,
+	)
+
+	parts := []string{
+		headerLine,
+		m.styles.itemMuted.Render(strings.Repeat("─", innerW)),
+		m.helpViewport.View(),
+		m.styles.itemMuted.Render(strings.Repeat("─", innerW)),
+		clampSingleLine(m.styles.itemMuted.Render(truncateText("j/k ou mouse: rolar   Esc / h / ? / Enter: fechar", innerW)), innerW),
+	}
+
+	content := strings.Join(parts, "\n")
+	clamped := clampBoxContent(content, innerW, innerH)
+	box := m.styles.paneActive.Width(modalW).Height(modalH).Render(clamped)
 	return lipgloss.Place(m.width, m.height, lipgloss.Center, lipgloss.Center, box)
 }
 

@@ -2,6 +2,7 @@ package git
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -902,5 +903,145 @@ func TestBranches_RemoteTrackRenameAndRebase(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(repoB, "m.txt")); err != nil {
 		t.Errorf("expected m.txt after rebase: %v", err)
+	}
+}
+
+func TestDiffFileWithContext_FullFile(t *testing.T) {
+	ctx := context.Background()
+	dir := initTestRepo(t)
+
+	var lines []string
+	for i := 1; i <= 30; i++ {
+		lines = append(lines, fmt.Sprintf("line %d", i))
+	}
+	writeTestFile(t, dir, "long.txt", strings.Join(lines, "\n")+"\n")
+	runGitTest(t, dir, "add", ".")
+	runGitTest(t, dir, "commit", "-m", "init long")
+
+	lines[14] = "line 15 edited"
+	writeTestFile(t, dir, "long.txt", strings.Join(lines, "\n")+"\n")
+
+	client := NewClient(dir)
+	statuses, err := client.ListStatus(ctx)
+	if err != nil || len(statuses) != 1 {
+		t.Fatalf("ListStatus: %+v (err=%v)", statuses, err)
+	}
+
+	focused, err := client.DiffFileWithContext(ctx, statuses[0], false)
+	if err != nil {
+		t.Fatalf("DiffFileWithContext focused: %v", err)
+	}
+	if strings.Contains(focused, " line 1\n") || strings.Contains(focused, " line 30\n") {
+		t.Fatalf("expected focused diff to omit distant context lines:\n%s", focused)
+	}
+
+	full, err := client.DiffFileWithContext(ctx, statuses[0], true)
+	if err != nil {
+		t.Fatalf("DiffFileWithContext full: %v", err)
+	}
+	for _, want := range []string{" line 1\n", "-line 15\n", "+line 15 edited\n", " line 30\n"} {
+		if !strings.Contains(full, want) {
+			t.Errorf("full diff missing %q:\n%s", want, full)
+		}
+	}
+}
+
+func TestDiffFileWithContext_FullFileStagedAndUnstaged(t *testing.T) {
+	ctx := context.Background()
+	dir := initTestRepo(t)
+
+	var lines []string
+	for i := 1; i <= 30; i++ {
+		lines = append(lines, fmt.Sprintf("line %d", i))
+	}
+	writeTestFile(t, dir, "both.txt", strings.Join(lines, "\n")+"\n")
+	runGitTest(t, dir, "add", ".")
+	runGitTest(t, dir, "commit", "-m", "init both")
+
+	lines[4] = "line 5 staged"
+	writeTestFile(t, dir, "both.txt", strings.Join(lines, "\n")+"\n")
+	runGitTest(t, dir, "add", "both.txt")
+
+	lines[24] = "line 25 unstaged"
+	writeTestFile(t, dir, "both.txt", strings.Join(lines, "\n")+"\n")
+
+	client := NewClient(dir)
+	statuses, err := client.ListStatus(ctx)
+	if err != nil || len(statuses) != 1 {
+		t.Fatalf("ListStatus: %+v (err=%v)", statuses, err)
+	}
+
+	full, err := client.DiffFileWithContext(ctx, statuses[0], true)
+	if err != nil {
+		t.Fatalf("DiffFileWithContext full: %v", err)
+	}
+	if strings.Contains(full, "=== Staged ===") || strings.Contains(full, "=== Unstaged ===") {
+		t.Fatalf("expected single unified full-file diff vs HEAD without section duplication:\n%s", full)
+	}
+	for _, want := range []string{" line 1\n", "+line 5 staged\n", "+line 25 unstaged\n", " line 30\n"} {
+		if !strings.Contains(full, want) {
+			t.Errorf("full diff missing %q:\n%s", want, full)
+		}
+	}
+}
+
+func TestSaveResolvedConflict_WritesAndStages(t *testing.T) {
+	ctx := context.Background()
+	dir := initTestRepo(t)
+	writeTestFile(t, dir, "app.txt", "top\nconflict\nbottom\n")
+	runGitTest(t, dir, "add", ".")
+	runGitTest(t, dir, "commit", "-m", "base")
+
+	client := NewClient(dir)
+	if err := client.CreateBranch(ctx, "feat"); err != nil {
+		t.Fatalf("CreateBranch: %v", err)
+	}
+	writeTestFile(t, dir, "app.txt", "top\nfrom feat\nbottom\n")
+	runGitTest(t, dir, "add", ".")
+	runGitTest(t, dir, "commit", "-m", "feat")
+
+	if err := client.SwitchBranch(ctx, "main"); err != nil {
+		t.Fatalf("SwitchBranch: %v", err)
+	}
+	writeTestFile(t, dir, "app.txt", "top\nfrom main\nbottom\n")
+	runGitTest(t, dir, "add", ".")
+	runGitTest(t, dir, "commit", "-m", "main")
+
+	res, err := client.MergeBranch(ctx, "feat")
+	if err != nil || !res.Conflicted {
+		t.Fatalf("expected conflict, got res=%+v err=%v", res, err)
+	}
+
+	raw, isBin, err := client.ReadConflictFile(ctx, "app.txt")
+	if err != nil || isBin {
+		t.Fatalf("ReadConflictFile: isBin=%v err=%v", isBin, err)
+	}
+	cf := ParseConflictFile("app.txt", raw)
+	if len(cf.Blocks) != 1 {
+		t.Fatalf("got %d blocks, want 1", len(cf.Blocks))
+	}
+	cf.ResolveBlock(0, ChoiceBoth)
+	resolved, err := cf.BuildResolvedContent()
+	if err != nil {
+		t.Fatalf("BuildResolvedContent: %v", err)
+	}
+	if err := client.SaveResolvedConflict(ctx, "app.txt", resolved); err != nil {
+		t.Fatalf("SaveResolvedConflict: %v", err)
+	}
+
+	disk, err := os.ReadFile(filepath.Join(dir, "app.txt"))
+	if err != nil {
+		t.Fatalf("ReadFile: %v", err)
+	}
+	if strings.Contains(string(disk), "<<<<<<<") || string(disk) != "top\nfrom main\nfrom feat\nbottom\n" {
+		t.Fatalf("unexpected file on disk: %q", string(disk))
+	}
+
+	statuses, err := client.ListStatus(ctx)
+	if err != nil || len(statuses) != 1 {
+		t.Fatalf("ListStatus: %+v (err=%v)", statuses, err)
+	}
+	if statuses[0].IsConflicted || !statuses[0].IsStaged {
+		t.Fatalf("expected staged non-conflicted file, got %+v", statuses[0])
 	}
 }
