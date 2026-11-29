@@ -33,14 +33,18 @@ Opções e comandos disponíveis:
 
 ## Principais Funcionalidades
 
-- **Branches**: Liste branches locais e remotas, veja indicadores de *upstream* e *ahead/behind*, crie novas branches, troque de branch (com opção automática de *Stash + Trocar* quando houver alterações pendentes), faça merge e delete branches com segurança.
-- **Alterações**: Visualize arquivos modificados, adicionados, removidos e não rastreados; faça *stage* e *unstage*, crie commits, use *stash*/*pop* e descarte alterações com confirmação.
-- **Histórico de Commits**: Navegue pelos commits da branch atual (ou da branch selecionada), inspecione o diff completo de cada commit e execute *revert* ou *cherry-pick* com confirmação.
-- **Visualizador de Diff estilo VS Code**: Inspecione alterações em verde e vermelho com numeração de linhas, contagem `+X / -Y` e tela cheia alternando entre modo **Lado a Lado** e **Unificado** (`l`).
-- **Filtro rápido (`/`)**: Filtre branches, arquivos alterados ou commits em tempo real em qualquer aba.
-- **Preview de comandos Git**: Veja no rodapé o comando `git` exato executado por cada ação na interface.
-- **Sincronização remota (`fetch`, `pull`, `push`)**: Envie commits com `P` (configurando automaticamente `git push -u origin <branch>` quando não houver *upstream*).
-- **Conflitos**: Identifique blocos de conflito (`<<<<<<<` / `=======` / `>>>>>>>`) destacados visualmente e resolva escolhendo suas alterações (*Ours*), as alterações recebidas (*Theirs*) ou abrindo o arquivo diretamente no `$EDITOR`.
+- **Alterações & Diff como Tela Inicial**: O Ygg abre diretamente em **[1] Alterações**, com o painel de Diff em destaque (~68% da tela), facilitando revisar código logo ao iniciar.
+- **Visualizador de Diff Limpo, Colorido e de Arquivo Completo**:
+  - Oculta cabeçalhos técnicos crus (`diff --git`, `index`, `--- a/`, `+++ b/`, `@@`) e exibe cabeçalhos claros (`Modificado`, `Novo arquivo`, `Preparado para commit`, `Alterações locais`, `Trecho 1/N · Linhas X–Y`).
+  - **Syntax Highlighting** automático por linguagem integrado a **13 temas personalizáveis** (`T`: Ygg Charm, Catppuccin Mocha, Dracula, Tokyo Night, Nord, Gruvbox Dark, Aura Dark, Houston, One Dark, Rosé Pine, Kanagawa Wave, GitHub Dark e Monokai).
+  - Alterne entre **Modo Focado** e **Arquivo Completo** (`a`) para rolar o arquivo inteiro livremente (via teclado ou rodinha do mouse) e pular entre mudanças com `n`/`N`.
+  - Tela cheia (`Enter` / `d`) alternando entre **Lado a Lado** e **Unificado** (`l`).
+- **Resolvedor Interativo de Conflitos Bloco-a-Bloco**: Pressione `Enter` em qualquer arquivo com conflito para abrir o resolvedor guiado sem marcadores `<<<<<<<` crus, comparando **Sua versão** vs **Versão recebida** lado a lado, permitindo escolher bloco a bloco (`1` Sua, `2` Recebida, `3` Ambas, `u` Desfazer) com preview do resultado antes de salvar.
+- **Branches (`2`)**: Liste branches locais e remotas, veja indicadores de *upstream* e *ahead/behind*, crie novas branches, troque de branch (com opção automática de *Stash + Trocar* quando houver alterações pendentes), renomeie, faça merge, rebase e delete branches com segurança.
+- **Histórico de Commits (`3`)**: Navegue pelos commits da branch atual (ou da branch selecionada), inspecione o diff completo ou por arquivo de cada commit e execute *revert* ou *cherry-pick* com confirmação.
+- **Stashes (`4`)**: Guarde alterações temporárias, visualize o diff de cada stash e aplique (`apply` / `pop`) ou descarte (`drop`).
+- **Filtro rápido (`/`) e Suporte a Mouse**: Filtre branches, arquivos, commits ou stashes em tempo real e use a rodinha do mouse para rolar diffs e listas.
+- **Preview de comandos Git & Sincronização remota**: Veja no rodapé o comando `git` exato executado e sincronize com `f` (`fetch`), `p` (`pull`) e `P` (`push`).
 
 ## Atalhos de Teclado
 
@@ -48,67 +52,84 @@ Opções e comandos disponíveis:
 
 | Atalho | Ação |
 | --- | --- |
-| `Tab` / `1` / `2` / `3` | Alternar entre **Branches**, **Alterações** e **Histórico** |
-| `↑` / `k` e `↓` / `j` | Navegar pelos itens da lista |
+| `Tab` / `1` / `2` / `3` / `4` | Alternar entre **Alterações**, **Branch**, **Histórico** e **Stashes** |
+| `↑` / `k` e `↓` / `j` | Navegar pelos itens da lista (ou usar rodinha do mouse) |
 | `g` / `Home` e `G` / `End` | Ir para o início ou fim da lista |
-| `K` / `PgUp` / `Ctrl+U` e `J` / `PgDn` / `Ctrl+D` | Rolar o painel direito (commits ou diff) |
+| `K` / `PgUp` / `Ctrl+U` e `J` / `PgDn` / `Ctrl+D` | Rolar o painel direito (diff ou commits) |
+| `a` | Alternar diff entre **Focado** e **Arquivo Completo** |
+| `T` | Abrir seletor de **Temas** com pré-visualização ao vivo |
 | `/` | Filtrar itens da aba atual (`Enter` fixa o filtro, `Esc` limpa) |
 | `f` | Executar `git fetch --prune` |
 | `p` | Executar `git pull` |
 | `P` | Executar `git push` (configura `-u origin <branch>` se necessário) |
 | `R` / `F5` / `Ctrl+R` | Atualizar informações do repositório (também atualiza automaticamente) |
 | `Ctrl+K` | Configurar ou trocar a chave de API de IA |
-| `?` | Exibir / ocultar tela de ajuda |
+| `h` / `?` | Exibir / ocultar guia de atalhos |
 | `q` / `Ctrl+C` | Sair do Ygg |
 
-### Aba Branches (`1`)
+### Aba Alterações & Conflitos (`1`)
+
+| Atalho | Ação |
+| --- | --- |
+| `Espaço` / `s` | Adicionar ou remover arquivo do *stage* (*Stage / Unstage*) |
+| `Shift+Espaço` / `S` | Alternar *stage*/*unstage* de todas as alterações (`git add -A` / `git reset HEAD`) |
+| `Enter` / `d` | Abrir visualizador de diff em tela cheia (ou **Resolvedor de Conflitos** em arquivos conflitados) |
+| `a` | Alternar entre **Focado** e **Arquivo Completo** |
+| `c` | Abrir modal de commit |
+| `z` | Guardar (*Stash*) ou abrir aba de stashes |
+| `x` | Descartar alterações do arquivo (com confirmação) |
+| `e` | Abrir arquivo no `$EDITOR` |
+
+### Aba Branch (`2`)
 
 | Atalho | Ação |
 | --- | --- |
 | `Enter` | Trocar para a branch selecionada |
 | `r` | Mostrar / ocultar branches remotas |
 | `n` | Criar nova branch |
+| `M` / `F2` | Renomear branch local |
 | `d` | Deletar branch selecionada |
 | `m` | Fazer merge da branch selecionada na branch atual |
-
-### Aba Alterações & Conflitos (`2`)
-
-| Atalho | Ação |
-| --- | --- |
-| `Espaço` / `s` | Adicionar ou remover arquivo do *stage* (*Stage / Unstage*) |
-| `Shift+Espaço` / `S` | Alternar *stage*/*unstage* de todas as alterações (`git add -A` / `git reset HEAD`) |
-| `Enter` / `d` | Abrir visualizador de diff em tela cheia (estilo VS Code) |
-| `c` | Abrir modal de commit |
-| `z` | Guardar (*Stash*) ou restaurar (*Pop*) alterações |
-| `x` | Descartar alterações do arquivo (com confirmação) |
+| `B` | Fazer rebase da branch atual sobre a selecionada |
 
 ### Aba Histórico (`3`)
 
 | Atalho | Ação |
 | --- | --- |
-| `Enter` / `d` | Abrir diff completo do commit em tela cheia (estilo VS Code) |
+| `Enter` / `d` | Abrir diff completo do commit em tela cheia |
+| `←` / `→` | Inspecionar arquivo específico do commit |
+| `a` | Alternar arquivo selecionado do commit entre **Focado** e **Arquivo Completo** |
 | `v` | Reverter commit selecionado (`git revert --no-edit`, com confirmação) |
 | `y` | Aplicar commit na branch atual (`git cherry-pick`, com confirmação) |
-| `b` | Alternar histórico entre `HEAD` atual e a branch selecionada na aba `1` |
+| `b` | Alternar histórico entre `HEAD` atual e a branch selecionada na aba `2` |
 
 ### Visualizador de Diff em Tela Cheia (`Enter` / `d`)
 
 | Atalho | Ação |
 | --- | --- |
 | `l` | Alternar entre modo **Lado a Lado** e **Unificado** |
-| `j` / `k` e `J` / `K` | Rolar linha a linha ou meia página |
-| `[` / `]` | Ir para o arquivo ou commit anterior / próximo |
-| `Espaço` / `s` | Fazer *Stage / Unstage* do arquivo atual (na aba Alterações) |
+| `a` | Alternar entre **Focado** e **Arquivo Completo** |
+| `n` / `N` | Ir para o próximo trecho (ou próxima alteração no modo Arquivo Completo) |
+| `j` / `k` e `J` / `K` | Rolar linha a linha ou meia página (ou usar rodinha do mouse) |
+| `[` / `]` | Ir para o arquivo, commit ou stash anterior / próximo |
+| `Espaço` / `s` | Fazer *Stage / Unstage* do trecho atual (modo Focado) |
+| `S` | Fazer *Stage / Unstage* do arquivo inteiro |
 | `e` | Abrir arquivo atual no `$EDITOR` |
 | `Esc` / `q` / `Enter` | Fechar visualizador |
 
-### Resolução de Conflitos
+### Resolvedor Interativo de Conflitos (`Enter` no arquivo conflitado)
 
 | Atalho | Ação |
 | --- | --- |
-| `1` | Manter nossas alterações (*Ours*) |
-| `2` | Aceitar alterações recebidas (*Theirs*) |
+| `1` | Escolher **Sua versão** neste bloco |
+| `2` | Escolher **Versão recebida** neste bloco |
+| `3` | Manter **Ambas as versões** neste bloco |
+| `u` | Desfazer escolha do bloco atual |
+| `n` / `N` (ou `Tab`) | Avançar / voltar entre blocos de conflito |
+| `A` / `T` | Marcar todos os blocos como Sua (`A`) ou Recebida (`T`) |
+| `Enter` / `s` | Salvar arquivo resolvido e marcar como pronto (`git add`) |
 | `e` | Abrir arquivo conflitado no `$EDITOR` |
+| `Esc` / `q` | Voltar sem salvar |
 
 ## Estrutura do Projeto
 
@@ -140,4 +161,8 @@ go vet ./...
 ## Privacidade e Uso de IA
 
 Ao usar a geração de mensagem de commit com IA (`Ctrl+G`), o `git diff --cached` das alterações preparadas é enviado para os servidores da NVIDIA (`integrate.api.nvidia.com`). **Não utilize esta funcionalidade em repositórios com segredos expostos no diff ou sob NDA estrito.**
+
+## Créditos e Licenças dos Temas
+
+O realce de sintaxe é feito localmente com [Chroma](https://github.com/alecthomas/chroma) (licença MIT). Os esquemas de cores integrados utilizam paletas open-source sob licença MIT: **Catppuccin Mocha**, **Dracula**, **Tokyo Night**, **Nord**, **Gruvbox Dark**, **Aura Dark** (Dalton Menezes), **Houston** (Astro), **One Dark**, **Rosé Pine**, **Kanagawa Wave**, **GitHub Dark** e **Monokai**.
 
