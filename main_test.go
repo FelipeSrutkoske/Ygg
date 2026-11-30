@@ -2,6 +2,9 @@ package main
 
 import (
 	"bytes"
+	"os"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -42,5 +45,60 @@ func TestRunConfig_SetsAndUpdatesAPIKey(t *testing.T) {
 	cfg, err = config.Load()
 	if err != nil || cfg.AIAPIKey != "nvapi-second-key-1111" {
 		t.Fatalf("expected updated key, got %q (err=%v)", cfg.AIAPIKey, err)
+	}
+}
+
+func TestSyncLowercaseBinary_ReplacesExistingAndPreservesExecPerm(t *testing.T) {
+	binDir := t.TempDir()
+	ext := ""
+	if runtime.GOOS == "windows" {
+		ext = ".exe"
+	}
+
+	srcPath := filepath.Join(binDir, "Ygg"+ext)
+	dstPath := filepath.Join(binDir, "ygg"+ext)
+
+	if err := os.WriteFile(dstPath, []byte("old-binary"), 0o755); err != nil {
+		t.Fatalf("write old dst: %v", err)
+	}
+	if err := os.WriteFile(srcPath, []byte("new-binary"), 0o755); err != nil {
+		t.Fatalf("write new src: %v", err)
+	}
+
+	gotPath, err := syncLowercaseBinary(binDir)
+	if err != nil {
+		t.Fatalf("syncLowercaseBinary failed: %v", err)
+	}
+	if gotPath != dstPath {
+		t.Fatalf("gotPath = %q, want %q", gotPath, dstPath)
+	}
+
+	gotBytes, err := os.ReadFile(dstPath)
+	if err != nil {
+		t.Fatalf("read dst: %v", err)
+	}
+	if string(gotBytes) != "new-binary" {
+		t.Fatalf("dst content = %q, want %q", string(gotBytes), "new-binary")
+	}
+
+	info, err := os.Stat(dstPath)
+	if err != nil {
+		t.Fatalf("stat dst: %v", err)
+	}
+	if runtime.GOOS != "windows" && info.Mode()&0o111 == 0 {
+		t.Fatalf("expected executable permission on %s, got mode %o", dstPath, info.Mode())
+	}
+}
+
+func TestUpdateEnv_SetsDirectProxy(t *testing.T) {
+	env := updateEnv([]string{"PATH=/usr/bin", "GOPROXY=https://proxy.golang.org,direct"})
+	found := ""
+	for _, entry := range env {
+		if strings.HasPrefix(entry, "GOPROXY=") {
+			found = entry
+		}
+	}
+	if found != "GOPROXY=direct" {
+		t.Fatalf("expected GOPROXY=direct, got %q (env=%v)", found, env)
 	}
 }

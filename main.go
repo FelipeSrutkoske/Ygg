@@ -6,6 +6,8 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"runtime"
 	"strings"
 
 	tea "charm.land/bubbletea/v2"
@@ -39,6 +41,84 @@ Opções:
 `)
 }
 
+func updateEnv(baseEnv []string) []string {
+	out := make([]string, 0, len(baseEnv)+1)
+	for _, entry := range baseEnv {
+		if !strings.HasPrefix(entry, "GOPROXY=") {
+			out = append(out, entry)
+		}
+	}
+	return append(out, "GOPROXY=direct")
+}
+
+func resolveGoBinDir() (string, error) {
+	if out, err := exec.Command("go", "env", "GOBIN").Output(); err == nil {
+		if binDir := strings.TrimSpace(string(out)); binDir != "" {
+			return binDir, nil
+		}
+	}
+	out, err := exec.Command("go", "env", "GOPATH").Output()
+	if err != nil {
+		return "", fmt.Errorf("não foi possível obter GOPATH: %w", err)
+	}
+	for _, p := range filepath.SplitList(strings.TrimSpace(string(out))) {
+		if trimmed := strings.TrimSpace(p); trimmed != "" {
+			return filepath.Join(trimmed, "bin"), nil
+		}
+	}
+	return "", fmt.Errorf("GOPATH vazio")
+}
+
+func syncLowercaseBinary(binDir string) (string, error) {
+	ext := ""
+	if runtime.GOOS == "windows" {
+		ext = ".exe"
+	}
+	src := filepath.Join(binDir, "Ygg"+ext)
+	dst := filepath.Join(binDir, "ygg"+ext)
+
+	srcInfo, err := os.Stat(src)
+	if err != nil {
+		return "", fmt.Errorf("binário atualizado não encontrado em %s: %w", src, err)
+	}
+	if dstInfo, err := os.Stat(dst); err == nil && os.SameFile(srcInfo, dstInfo) {
+		return dst, nil
+	}
+
+	in, err := os.Open(src)
+	if err != nil {
+		return "", err
+	}
+	defer in.Close()
+
+	tmpFile, err := os.CreateTemp(binDir, "ygg-update-*")
+	if err != nil {
+		return "", err
+	}
+	tmpPath := tmpFile.Name()
+	cleanupTmp := func() { _ = os.Remove(tmpPath) }
+
+	if _, err := io.Copy(tmpFile, in); err != nil {
+		_ = tmpFile.Close()
+		cleanupTmp()
+		return "", err
+	}
+	if err := tmpFile.Chmod(0o755); err != nil {
+		_ = tmpFile.Close()
+		cleanupTmp()
+		return "", err
+	}
+	if err := tmpFile.Close(); err != nil {
+		cleanupTmp()
+		return "", err
+	}
+	if err := os.Rename(tmpPath, dst); err != nil {
+		cleanupTmp()
+		return "", err
+	}
+	return dst, nil
+}
+
 func runUpdate() error {
 	if _, err := exec.LookPath("go"); err != nil {
 		return fmt.Errorf("o Go não foi encontrado no PATH: %w\nInstale o Go (https://go.dev/dl/) para atualizar via 'go install'", err)
@@ -46,13 +126,23 @@ func runUpdate() error {
 
 	fmt.Printf("Atualizando ygg (%s)...\n", moduleInstallTarget)
 	cmd := exec.Command("go", "install", moduleInstallTarget)
+	cmd.Env = updateEnv(os.Environ())
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 	if err := cmd.Run(); err != nil {
 		return fmt.Errorf("falha ao atualizar o ygg: %w", err)
 	}
 
-	fmt.Println("ygg atualizado com sucesso!")
+	binDir, err := resolveGoBinDir()
+	if err != nil {
+		return fmt.Errorf("ygg instalado, mas falhou ao localizar diretório binário: %w", err)
+	}
+	dst, err := syncLowercaseBinary(binDir)
+	if err != nil {
+		return fmt.Errorf("ygg instalado, mas falhou ao atualizar executável 'ygg': %w", err)
+	}
+
+	fmt.Printf("ygg atualizado com sucesso em %s!\n", dst)
 	return nil
 }
 
