@@ -1051,7 +1051,7 @@ func (m Model) renderModal() string {
 		}
 		body = m.styles.modalTitle.Render(fmt.Sprintf("Fazer commit (%d arquivo(s) preparado(s))", m.state.StagedCount)) + "\n\n" +
 			"Mensagem:\n" +
-			m.input.View() + "\n\n" +
+			m.commitInput.View() + "\n\n" +
 			statusLine
 
 	case modalAPIKey:
@@ -1163,8 +1163,20 @@ func (m Model) renderModal() string {
 			m.styles.itemMuted.Render("j/k: navegar   Enter ou 1/2/3: escolher   Esc: cancelar")
 	}
 
-	box := m.styles.modalBox.MaxWidth(max(40, m.width-6)).Render(body)
+	boxStyle := m.styles.modalBox.MaxWidth(max(40, m.width-6))
+	if m.modal == modalCommit {
+		boxStyle = m.styles.modalBox.Width(commitModalWidth(m.width))
+	}
+	box := boxStyle.Render(body)
 	return lipgloss.Place(m.width, m.height, lipgloss.Center, lipgloss.Center, box)
+}
+
+func commitModalWidth(termWidth int) int {
+	return min(84, max(40, termWidth-6))
+}
+
+func commitInputWidth(termWidth int) int {
+	return max(20, commitModalWidth(termWidth)-6)
 }
 
 func (m *Model) openHelpModal() {

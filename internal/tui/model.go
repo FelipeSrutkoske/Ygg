@@ -10,6 +10,7 @@ import (
 	"charm.land/bubbles/v2/help"
 	"charm.land/bubbles/v2/key"
 	"charm.land/bubbles/v2/spinner"
+	"charm.land/bubbles/v2/textarea"
 	"charm.land/bubbles/v2/textinput"
 	"charm.land/bubbles/v2/viewport"
 	tea "charm.land/bubbletea/v2"
@@ -106,6 +107,7 @@ type Model struct {
 	returnToDiff      bool
 	modalChoice       int
 	input             textinput.Model
+	commitInput       textarea.Model
 
 	viewport viewport.Model
 	spinner  spinner.Model
@@ -132,6 +134,14 @@ func NewModel(client *git.Client) Model {
 	ti.CharLimit = 120
 	ti.SetWidth(44)
 
+	ca := textarea.New()
+	ca.ShowLineNumbers = false
+	ca.Prompt = "> "
+	ca.Placeholder = "Mensagem do commit"
+	ca.CharLimit = 500
+	ca.SetHeight(4)
+	ca.SetWidth(78)
+
 	fi := textinput.New()
 	fi.CharLimit = 80
 	fi.SetWidth(32)
@@ -149,6 +159,7 @@ func NewModel(client *git.Client) Model {
 		helpViewport:      helpVP,
 		spinner:           sp,
 		input:             ti,
+		commitInput:       ca,
 		filterInput:       fi,
 		help:              h,
 		keys:              defaultKeyMap(),
@@ -176,6 +187,8 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.syncConflictResolverViewport()
 		} else if m.modal == modalHelp {
 			m.syncHelpModal()
+		} else if m.modal == modalCommit {
+			m.commitInput.SetWidth(commitInputWidth(m.width))
 		}
 		return m, nil
 
@@ -447,8 +460,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		m.errMsg = ""
-		m.input.SetValue(msg.message)
-		m.input.CursorEnd()
+		m.commitInput.SetWidth(commitInputWidth(m.width))
+		m.commitInput.SetValue(msg.message)
+		m.commitInput.MoveToBegin()
 		return m, nil
 
 	case mergeDoneMsg:
@@ -1114,10 +1128,9 @@ func (m Model) handleChangesKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		m.modal = modalCommit
-		m.input.EchoMode = textinput.EchoNormal
-		m.input.SetValue("")
-		m.input.Placeholder = "Mensagem do commit"
-		m.input.Focus()
+		m.commitInput.SetWidth(commitInputWidth(m.width))
+		m.commitInput.SetValue("")
+		m.commitInput.Focus()
 		return m, nil
 	case key.Matches(msg, m.keys.Stash):
 		if m.state.ChangedCount > 0 {
@@ -1597,7 +1610,7 @@ func (m Model) handleModalKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		switch k {
 		case "esc":
 			m.modal = modalNone
-			m.input.Blur()
+			m.commitInput.Blur()
 			return m, nil
 		case "ctrl+k":
 			m.openAPIKeyModal(modalCommit, false, "")
@@ -1616,9 +1629,9 @@ func (m Model) handleModalKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			m.errMsg = ""
 			return m, tea.Batch(m.spinner.Tick, generateCommitMsgCmd(m.client, cfg.AIAPIKey, cfg.AIModel))
 		case "enter":
-			message := strings.TrimSpace(m.input.Value())
+			message := strings.TrimSpace(m.commitInput.Value())
 			m.modal = modalNone
-			m.input.Blur()
+			m.commitInput.Blur()
 			if message == "" {
 				m.errMsg = "A mensagem do commit nao pode estar vazia"
 				return m, nil
@@ -1627,7 +1640,7 @@ func (m Model) handleModalKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			return m, tea.Batch(m.spinner.Tick, commitCmd(m.client, message))
 		default:
 			var cmd tea.Cmd
-			m.input, cmd = m.input.Update(msg)
+			m.commitInput, cmd = m.commitInput.Update(msg)
 			return m, cmd
 		}
 
@@ -1635,14 +1648,13 @@ func (m Model) handleModalKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		switch k {
 		case "esc":
 			m.input.EchoMode = textinput.EchoNormal
-			m.input.Placeholder = "Mensagem do commit"
 			m.input.SetValue("")
 			m.errMsg = ""
 			m.modal = m.apiKeyReturnModal
+			m.input.Blur()
 			if m.modal == modalCommit {
-				m.input.Focus()
-			} else {
-				m.input.Blur()
+				m.commitInput.SetWidth(commitInputWidth(m.width))
+				m.commitInput.Focus()
 			}
 			return m, nil
 		case "ctrl+v", "ctrl+shift+v":
@@ -1670,7 +1682,9 @@ func (m Model) handleModalKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			m.errMsg = ""
 			if m.apiKeyReturnModal == modalCommit {
 				m.modal = modalCommit
-				m.input.Focus()
+				m.input.Blur()
+				m.commitInput.SetWidth(commitInputWidth(m.width))
+				m.commitInput.Focus()
 				if m.apiKeyRunGenerate {
 					m.loading = true
 					return m, tea.Batch(m.spinner.Tick, generateCommitMsgCmd(m.client, cfg.AIAPIKey, cfg.AIModel))

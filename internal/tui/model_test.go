@@ -1074,3 +1074,44 @@ func TestAddToGitignoreCmd(t *testing.T) {
 		t.Fatalf("unexpected msg for tracked file: %+v", msgTracked)
 	}
 }
+
+func TestCommitModalFixedWidthAndCursorStart(t *testing.T) {
+	m := setupLoadedTestModel()
+	m.state.StagedCount = 2
+	m.modal = modalCommit
+	m.commitInput.SetWidth(commitInputWidth(m.width))
+	m.loading = true
+
+	loadingView := ansiSeqRe.ReplaceAllString(m.renderModal(), "")
+	var loadingBoxWidth int
+	for _, line := range strings.Split(loadingView, "\n") {
+		if strings.Contains(line, "╭") && strings.Contains(line, "╮") {
+			loadingBoxWidth = lipgloss.Width(strings.TrimSpace(line))
+			break
+		}
+	}
+
+	generated := "feat: improve update flow and build metadata version reporting across commands"
+	updated, _ := m.Update(commitMsgGeneratedMsg{message: generated})
+	m = updated.(Model)
+
+	if m.commitInput.Line() != 0 || m.commitInput.Column() != 0 {
+		t.Fatalf("expected cursor at start (0,0), got (%d,%d)", m.commitInput.Line(), m.commitInput.Column())
+	}
+
+	doneView := ansiSeqRe.ReplaceAllString(m.renderModal(), "")
+	var doneBoxWidth int
+	for _, line := range strings.Split(doneView, "\n") {
+		if strings.Contains(line, "╭") && strings.Contains(line, "╮") {
+			doneBoxWidth = lipgloss.Width(strings.TrimSpace(line))
+			break
+		}
+	}
+
+	if loadingBoxWidth == 0 || loadingBoxWidth != doneBoxWidth {
+		t.Fatalf("expected constant modal width, got loading=%d done=%d", loadingBoxWidth, doneBoxWidth)
+	}
+	if !strings.Contains(doneView, "feat: improve update flow") || !strings.Contains(doneView, "across") || !strings.Contains(doneView, "commands") {
+		t.Fatalf("expected full wrapped generated message to be visible in modal:\n%s", doneView)
+	}
+}
