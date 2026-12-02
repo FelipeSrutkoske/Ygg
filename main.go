@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"runtime/debug"
 	"strings"
 
 	tea "charm.land/bubbletea/v2"
@@ -18,7 +19,20 @@ import (
 
 var version = "0.1.0"
 
-const moduleInstallTarget = "github.com/FelipeSrutkoske/Ygg@latest"
+const (
+	modulePath          = "github.com/FelipeSrutkoske/Ygg"
+	moduleInstallTarget = modulePath + "@latest"
+)
+
+func currentVersion() string {
+	if info, ok := debug.ReadBuildInfo(); ok {
+		v := strings.TrimSpace(info.Main.Version)
+		if v != "" && v != "(devel)" {
+			return v
+		}
+	}
+	return "v" + strings.TrimPrefix(version, "v")
+}
 
 func printHelp() {
 	fmt.Print(`Ygg (Yggdrasil) — Gerenciador visual de Git no terminal
@@ -124,25 +138,76 @@ func runUpdate() error {
 		return fmt.Errorf("o Go não foi encontrado no PATH: %w\nInstale o Go (https://go.dev/dl/) para atualizar via 'go install'", err)
 	}
 
-	fmt.Printf("Atualizando ygg (%s)...\n", moduleInstallTarget)
-	cmd := exec.Command("go", "install", moduleInstallTarget)
-	cmd.Env = updateEnv(os.Environ())
-	cmd.Stdout = os.Stdout
-	cmd.Stderr = os.Stderr
-	if err := cmd.Run(); err != nil {
+	env := updateEnv(os.Environ())
+	queryLatest := func() (string, error) {
+		cmd := exec.Command("go", "list", "-m", "-f", "{{.Version}}", moduleInstallTarget)
+		cmd.Env = env
+		out, err := cmd.Output()
+		if err != nil {
+			return "", err
+		}
+		return strings.TrimSpace(string(out)), nil
+	}
+	install := func(target string) error {
+		cmd := exec.Command("go", "install", target)
+		cmd.Env = env
+		cmd.Stdout = os.Stdout
+		cmd.Stderr = os.Stderr
+		return cmd.Run()
+	}
+	syncBin := func() (string, error) {
+		binDir, err := resolveGoBinDir()
+		if err != nil {
+			return "", fmt.Errorf("ygg instalado, mas falhou ao localizar diretório binário: %w", err)
+		}
+		dst, err := syncLowercaseBinary(binDir)
+		if err != nil {
+			return "", fmt.Errorf("ygg instalado, mas falhou ao atualizar executável 'ygg': %w", err)
+		}
+		return dst, nil
+	}
+
+	return runUpdateWith(os.Stdout, currentVersion(), queryLatest, install, syncBin)
+}
+
+func runUpdateWith(
+	out io.Writer,
+	current string,
+	queryLatest func() (string, error),
+	install func(target string) error,
+	syncBin func() (string, error),
+) error {
+	fmt.Fprintf(out, "Versão atual: %s\n", current)
+	fmt.Fprintln(out, "Buscando versão mais recente...")
+
+	latest, err := queryLatest()
+	target := moduleInstallTarget
+	if err == nil && latest != "" {
+		fmt.Fprintf(out, "Versão encontrada: %s\n", latest)
+		if latest == current {
+			fmt.Fprintf(out, "Você já está na versão mais recente (%s).\n", latest)
+			return nil
+		}
+		fmt.Fprintf(out, "Atualizando de %s -> %s...\n", current, latest)
+		target = modulePath + "@" + latest
+	} else {
+		fmt.Fprintf(out, "Atualizando %s (%s)...\n", current, moduleInstallTarget)
+	}
+
+	if err := install(target); err != nil {
 		return fmt.Errorf("falha ao atualizar o ygg: %w", err)
 	}
 
-	binDir, err := resolveGoBinDir()
+	dst, err := syncBin()
 	if err != nil {
-		return fmt.Errorf("ygg instalado, mas falhou ao localizar diretório binário: %w", err)
-	}
-	dst, err := syncLowercaseBinary(binDir)
-	if err != nil {
-		return fmt.Errorf("ygg instalado, mas falhou ao atualizar executável 'ygg': %w", err)
+		return err
 	}
 
-	fmt.Printf("ygg atualizado com sucesso em %s!\n", dst)
+	if latest != "" {
+		fmt.Fprintf(out, "Atualização concluída! (%s -> %s) em %s\n", current, latest, dst)
+	} else {
+		fmt.Fprintf(out, "Atualização concluída! ygg atualizado em %s\n", dst)
+	}
 	return nil
 }
 
@@ -203,7 +268,7 @@ func main() {
 			printHelp()
 			return
 		case "-v", "--version":
-			fmt.Printf("ygg v%s\n", version)
+			fmt.Printf("ygg %s\n", currentVersion())
 			return
 		case "config":
 			if len(os.Args) > 2 {

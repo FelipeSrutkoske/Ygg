@@ -102,3 +102,59 @@ func TestUpdateEnv_SetsDirectProxy(t *testing.T) {
 		t.Fatalf("expected GOPROXY=direct, got %q (env=%v)", found, env)
 	}
 }
+
+func TestRunUpdateWith_UpgradeFlow(t *testing.T) {
+	var out strings.Builder
+	var installedTarget string
+	err := runUpdateWith(
+		&out,
+		"v0.1.0",
+		func() (string, error) { return "v0.2.0", nil },
+		func(target string) error {
+			installedTarget = target
+			return nil
+		},
+		func() (string, error) { return "/usr/local/bin/ygg", nil },
+	)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if installedTarget != modulePath+"@v0.2.0" {
+		t.Fatalf("installed target = %q, want %q", installedTarget, modulePath+"@v0.2.0")
+	}
+	got := out.String()
+	for _, want := range []string{
+		"Versão atual: v0.1.0",
+		"Versão encontrada: v0.2.0",
+		"Atualizando de v0.1.0 -> v0.2.0...",
+		"Atualização concluída! (v0.1.0 -> v0.2.0) em /usr/local/bin/ygg",
+	} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("output missing %q:\n%s", want, got)
+		}
+	}
+}
+
+func TestRunUpdateWith_AlreadyUpToDate(t *testing.T) {
+	var out strings.Builder
+	installed := false
+	err := runUpdateWith(
+		&out,
+		"v0.2.0",
+		func() (string, error) { return "v0.2.0", nil },
+		func(string) error {
+			installed = true
+			return nil
+		},
+		func() (string, error) { return "/usr/local/bin/ygg", nil },
+	)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if installed {
+		t.Fatalf("expected install not to be called when already on latest version")
+	}
+	if !strings.Contains(out.String(), "Você já está na versão mais recente (v0.2.0).") {
+		t.Fatalf("unexpected output:\n%s", out.String())
+	}
+}
