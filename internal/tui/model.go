@@ -14,6 +14,7 @@ import (
 	"charm.land/bubbles/v2/textinput"
 	"charm.land/bubbles/v2/viewport"
 	tea "charm.land/bubbletea/v2"
+	"charm.land/lipgloss/v2"
 	"github.com/FelipeSrutkoske/Ygg/internal/ai"
 	"github.com/FelipeSrutkoske/Ygg/internal/config"
 	"github.com/FelipeSrutkoske/Ygg/internal/git"
@@ -136,11 +137,15 @@ func NewModel(client *git.Client) Model {
 
 	ca := textarea.New()
 	ca.ShowLineNumbers = false
-	ca.Prompt = "> "
+	ca.Prompt = ""
 	ca.Placeholder = "Mensagem do commit"
 	ca.CharLimit = 500
 	ca.SetHeight(4)
 	ca.SetWidth(78)
+	caStyles := ca.Styles()
+	caStyles.Focused.CursorLine = lipgloss.NewStyle()
+	caStyles.Blurred.CursorLine = lipgloss.NewStyle()
+	ca.SetStyles(caStyles)
 
 	fi := textinput.New()
 	fi.CharLimit = 80
