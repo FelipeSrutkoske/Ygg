@@ -1045,3 +1045,39 @@ func TestSaveResolvedConflict_WritesAndStages(t *testing.T) {
 		t.Fatalf("expected staged non-conflicted file, got %+v", statuses[0])
 	}
 }
+
+func TestAddToGitignore(t *testing.T) {
+	dir := initTestRepo(t)
+	client := NewClient(dir)
+	ctx := context.Background()
+
+	added, err := client.AddToGitignore(ctx, "debug.log")
+	if err != nil || !added {
+		t.Fatalf("expected added=true, err=nil; got added=%v, err=%v", added, err)
+	}
+
+	added, err = client.AddToGitignore(ctx, "debug.log")
+	if err != nil || added {
+		t.Fatalf("expected added=false, err=nil for duplicate; got added=%v, err=%v", added, err)
+	}
+
+	gitignorePath := filepath.Join(dir, ".gitignore")
+	if err := os.WriteFile(gitignorePath, []byte("*.tmp"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	added, err = client.AddToGitignore(ctx, "build/out.bin")
+	if err != nil || !added {
+		t.Fatalf("expected added=true, err=nil; got added=%v, err=%v", added, err)
+	}
+	data, err := os.ReadFile(gitignorePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(data) != "*.tmp\nbuild/out.bin\n" {
+		t.Fatalf("unexpected .gitignore content: %q", string(data))
+	}
+
+	if _, err := client.AddToGitignore(ctx, "   "); err == nil {
+		t.Fatal("expected error for empty path")
+	}
+}

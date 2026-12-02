@@ -1224,6 +1224,7 @@ func (m Model) renderHelpGuideContent(width int) string {
 		{"c", "Fazer commit"},
 		{"z", "Guardar em stash"},
 		{"x", "Descartar alteracoes"},
+		{"i", "Adicionar ao .gitignore"},
 		{"e", "Abrir no $EDITOR"},
 	}
 	branches := []helpEntry{

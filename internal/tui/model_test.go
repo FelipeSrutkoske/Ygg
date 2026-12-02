@@ -2,11 +2,15 @@ package tui
 
 import (
 	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"testing"
 	"time"
 
+	"charm.land/bubbles/v2/key"
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
 	"github.com/FelipeSrutkoske/Ygg/internal/ai"
@@ -1016,5 +1020,57 @@ func TestLeftPaneHints_NoEllipsisAtStandardWidths(t *testing.T) {
 				t.Errorf("%s width %d: unexpected ellipsis in hint line %q", name, w, hintLine)
 			}
 		}
+	}
+}
+
+func TestIgnoreKeybindAddsFileToGitignore(t *testing.T) {
+	emptyModel := NewModel(git.NewClient(t.TempDir()))
+	_, cmd := emptyModel.Update(keyRune('i'))
+	if cmd != nil {
+		t.Fatalf("expected nil cmd on empty file list")
+	}
+
+	m := setupLoadedTestModel()
+	if !key.Matches(keyRune('i'), m.keys.Ignore) {
+		t.Fatalf("expected 'i' to match m.keys.Ignore")
+	}
+	help := ansiSeqRe.ReplaceAllString(m.renderHelpGuideContent(100), "")
+	if !strings.Contains(help, ".gitignore") {
+		t.Fatalf("expected help guide to mention .gitignore")
+	}
+
+	updated, cmd := m.Update(keyRune('i'))
+	if cmd == nil {
+		t.Fatalf("expected non-nil cmd when pressing 'i' with selected file")
+	}
+	if !updated.(Model).loading {
+		t.Fatalf("expected loading=true after pressing 'i'")
+	}
+}
+
+func TestAddToGitignoreCmd(t *testing.T) {
+	dir := t.TempDir()
+	cmd := exec.Command("git", "-C", dir, "init", "-b", "main")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("git init failed: %v\n%s", err, string(out))
+	}
+	if err := os.WriteFile(filepath.Join(dir, "secret.env"), []byte("KEY=1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	client := git.NewClient(dir)
+
+	msg := addToGitignoreCmd(client, git.FileStatus{Path: "secret.env", IsUntracked: true})().(actionDoneMsg)
+	if msg.err != nil || !strings.Contains(msg.message, "Adicionado ao .gitignore") {
+		t.Fatalf("unexpected msg for untracked: %+v", msg)
+	}
+
+	msgDup := addToGitignoreCmd(client, git.FileStatus{Path: "secret.env", IsUntracked: true})().(actionDoneMsg)
+	if msgDup.err != nil || !strings.Contains(msgDup.message, "Já está no .gitignore") {
+		t.Fatalf("unexpected msg for duplicate: %+v", msgDup)
+	}
+
+	msgTracked := addToGitignoreCmd(client, git.FileStatus{Path: "tracked.txt", IsUnstaged: true})().(actionDoneMsg)
+	if msgTracked.err != nil || !strings.Contains(msgTracked.message, "já rastreado") {
+		t.Fatalf("unexpected msg for tracked file: %+v", msgTracked)
 	}
 }

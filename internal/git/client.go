@@ -1191,3 +1191,49 @@ func truncateOutput(s string, maxBytes int) string {
 	}
 	return s[:maxBytes] + "\n... (truncated)\n"
 }
+
+// AddToGitignore appends relPath to the repository's .gitignore if not already present.
+// Returns true when a new entry was written, or false if it was already listed.
+func (c *Client) AddToGitignore(ctx context.Context, relPath string) (bool, error) {
+	entry := filepath.ToSlash(strings.TrimSpace(relPath))
+	if entry == "" {
+		return false, errors.New("empty path for .gitignore")
+	}
+
+	rootDir, isRepo, err := c.resolveRoot(ctx)
+	if err != nil {
+		return false, err
+	}
+	if !isRepo {
+		return false, errors.New("not a git repository")
+	}
+	if rootDir == "" {
+		rootDir = c.dir
+	}
+
+	gitignorePath := filepath.Join(rootDir, ".gitignore")
+	data, err := os.ReadFile(gitignorePath)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return false, err
+	}
+
+	content := string(data)
+	for _, line := range strings.Split(content, "\n") {
+		if strings.TrimSpace(strings.TrimSuffix(line, "\r")) == entry {
+			return false, nil
+		}
+	}
+
+	var b strings.Builder
+	b.WriteString(content)
+	if content != "" && !strings.HasSuffix(content, "\n") {
+		b.WriteByte('\n')
+	}
+	b.WriteString(entry)
+	b.WriteByte('\n')
+
+	if err := os.WriteFile(gitignorePath, []byte(b.String()), 0o644); err != nil {
+		return false, err
+	}
+	return true, nil
+}

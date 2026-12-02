@@ -361,6 +361,22 @@ func discardHunkCmd(client *git.Client, path, patch string, staged bool) tea.Cmd
 	}
 }
 
+func addToGitignoreCmd(client *git.Client, file git.FileStatus) tea.Cmd {
+	return func() tea.Msg {
+		added, err := client.AddToGitignore(context.Background(), file.Path)
+		if err != nil {
+			return actionDoneMsg{err: err}
+		}
+		if !added {
+			return actionDoneMsg{message: fmt.Sprintf("Já está no .gitignore: %s", file.Path)}
+		}
+		if !file.IsUntracked {
+			return actionDoneMsg{message: fmt.Sprintf("Adicionado ao .gitignore (arquivo já rastreado pelo Git): %s", file.Path)}
+		}
+		return actionDoneMsg{message: fmt.Sprintf("Adicionado ao .gitignore: %s", file.Path)}
+	}
+}
+
 func commitCmd(client *git.Client, message string) tea.Cmd {
 	return func() tea.Msg {
 		if err := client.Commit(context.Background(), message); err != nil {

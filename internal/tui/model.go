@@ -1141,6 +1141,12 @@ func (m Model) handleChangesKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		m.modalFile = files[m.fileIdx]
 		m.modalTarget = m.modalFile.Path
 		return m, nil
+	case key.Matches(msg, m.keys.Ignore):
+		if len(files) == 0 {
+			return m, nil
+		}
+		m.loading = true
+		return m, tea.Batch(m.spinner.Tick, addToGitignoreCmd(m.client, files[m.fileIdx]))
 	}
 	return m, nil
 }

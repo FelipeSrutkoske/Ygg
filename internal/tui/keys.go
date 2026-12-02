@@ -27,6 +27,7 @@ type keyMap struct {
 	Stash              key.Binding
 	ApplyStash         key.Binding
 	Discard            key.Binding
+	Ignore             key.Binding
 	ViewDiff           key.Binding
 	ToggleDiffMode     key.Binding
 	ToggleFullFile     key.Binding
@@ -152,6 +153,10 @@ func defaultKeyMap() keyMap {
 			key.WithKeys("x"),
 			key.WithHelp("x", "descartar alterações / dropar stash"),
 		),
+		Ignore: key.NewBinding(
+			key.WithKeys("i"),
+			key.WithHelp("i", "adicionar ao .gitignore"),
+		),
 		ViewDiff: key.NewBinding(
 			key.WithKeys("enter", "d"),
 			key.WithHelp("Enter/d", "abrir diff VS Code"),
@@ -263,7 +268,7 @@ func (k keyMap) FullHelp() [][]key.Binding {
 	return [][]key.Binding{
 		{k.Up, k.Down, k.Top, k.Bottom, k.PageUp, k.PageDown, k.NextTab, k.Filter},
 		{k.Switch, k.ToggleRemotes, k.NewBranch, k.RenameBranch, k.DeleteBranch, k.MergeBranch, k.RebaseBranch},
-		{k.Stage, k.StageAll, k.Commit, k.Stash, k.ApplyStash, k.Discard, k.ViewDiff, k.ToggleDiffMode, k.ToggleFullFile, k.NextHunk, k.PrevHunk, k.OpenEditor},
+		{k.Stage, k.StageAll, k.Commit, k.Stash, k.ApplyStash, k.Discard, k.Ignore, k.ViewDiff, k.ToggleDiffMode, k.ToggleFullFile, k.NextHunk, k.PrevHunk, k.OpenEditor},
 		{k.RevertCommit, k.CherryPick, k.ToggleCommitBranch, k.CommitPrevFile, k.CommitNextFile, k.ContinueOp, k.AbortOp, k.KeepOurs, k.AcceptTheirs, k.KeepBoth},
 		{k.Fetch, k.Pull, k.Push, k.Refresh, k.Theme, k.ConfigureAPIKey, k.Help, k.Quit},
 	}
