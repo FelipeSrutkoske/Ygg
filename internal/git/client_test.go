@@ -554,6 +554,9 @@ func TestShowCommit_RevertAndCherryPick(t *testing.T) {
 	if !strings.Contains(diff, "add feat") || !strings.Contains(diff, "+hello feat") {
 		t.Errorf("unexpected ShowCommit output:\n%s", diff)
 	}
+	if strings.Contains(diff, "test@example.com") || strings.Contains(diff, "<test@example.com>") {
+		t.Errorf("ShowCommit output should not contain author email:\n%s", diff)
+	}
 
 	if err := client.SwitchBranch(ctx, "main"); err != nil {
 		t.Fatalf("SwitchBranch main: %v", err)

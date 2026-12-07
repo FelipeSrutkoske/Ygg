@@ -866,6 +866,12 @@ func (m Model) renderRightPane(w, h int) string {
 
 func (m Model) renderCommitLog(width int) string {
 	width = max(16, width)
+	if m.activeTab == tabBranches {
+		branches := m.visibleBranches()
+		if len(branches) == 0 || m.commitsRef != branches[m.branchIdx].Name {
+			return clampSingleLine(m.styles.itemMuted.Render("Carregando commits..."), width)
+		}
+	}
 	if len(m.commits) == 0 {
 		return clampSingleLine(m.styles.emptyState.Render("Nenhum commit nesta branch ainda."), width)
 	}

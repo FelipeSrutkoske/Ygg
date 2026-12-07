@@ -1115,3 +1115,53 @@ func TestCommitModalFixedWidthAndCursorStart(t *testing.T) {
 		t.Fatalf("expected full wrapped generated message to be visible in modal:\n%s", doneView)
 	}
 }
+
+func TestBranchesTab_IgnoresStaleCommitsLoadedMsg(t *testing.T) {
+	m := setupLoadedTestModel()
+
+	// Switch to [2] Branches (starts on branch 0: "main").
+	updated, _ := m.Update(keyRune('2'))
+	m = updated.(Model)
+	if m.activeTab != tabBranches {
+		t.Fatalf("expected tabBranches, got %v", m.activeTab)
+	}
+	if len(m.commits) != 0 {
+		t.Fatalf("expected stale commits to be cleared while loading main, got %d", len(m.commits))
+	}
+	if got := ansiSeqRe.ReplaceAllString(m.renderCommitLog(60), ""); !strings.Contains(got, "Carregando commits") {
+		t.Fatalf("expected loading indicator while commitsRef != selected branch, got %q", got)
+	}
+
+	mainCommits := []git.Commit{
+		{Hash: "111aaaa", Subject: "main commit", Author: "Felipe", RelativeDate: "1 hour ago"},
+	}
+	featCommits := []git.Commit{
+		{Hash: "222bbbb", Subject: "feat/diff exclusive commit", Author: "Felipe", RelativeDate: "5 mins ago"},
+	}
+
+	// Move to feat/diff, then back to main.
+	updated, _ = m.Update(keySpecial(tea.KeyDown))
+	m = updated.(Model)
+	if m.branchIdx != 1 {
+		t.Fatalf("expected branchIdx=1, got %d", m.branchIdx)
+	}
+	updated, _ = m.Update(keySpecial(tea.KeyUp))
+	m = updated.(Model)
+	if m.branchIdx != 0 {
+		t.Fatalf("expected branchIdx=0, got %d", m.branchIdx)
+	}
+
+	// Load main commits.
+	updated, _ = m.Update(commitsLoadedMsg{ref: "main", commits: mainCommits})
+	m = updated.(Model)
+	if m.commitsRef != "main" || len(m.commits) != 1 || m.commits[0].Subject != "main commit" {
+		t.Fatalf("expected main commits, got ref=%q commits=%+v", m.commitsRef, m.commits)
+	}
+
+	// Late/stale response from feat/diff must be ignored while main is selected.
+	updated, _ = m.Update(commitsLoadedMsg{ref: "feat/diff", commits: featCommits})
+	m = updated.(Model)
+	if m.commitsRef != "main" || len(m.commits) != 1 || m.commits[0].Subject != "main commit" {
+		t.Fatalf("stale feat/diff commits overwrote main: ref=%q commits=%+v", m.commitsRef, m.commits)
+	}
+}

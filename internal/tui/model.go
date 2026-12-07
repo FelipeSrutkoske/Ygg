@@ -262,6 +262,17 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, m.refreshSelectionWithSilentCmd(msg.silent)
 
 	case commitsLoadedMsg:
+		switch m.activeTab {
+		case tabBranches:
+			branches := m.visibleBranches()
+			if len(branches) == 0 || msg.ref != branches[m.branchIdx].Name {
+				return m, nil
+			}
+		case tabCommits:
+			if msg.ref != m.historyRef() {
+				return m, nil
+			}
+		}
 		if msg.silent && msg.err != nil {
 			return m, nil
 		}
@@ -717,7 +728,13 @@ func (m *Model) refreshSelectionWithSilentCmd(silent bool) tea.Cmd {
 			m.syncRightPane()
 			return nil
 		}
-		return loadCommitsWithSilentCmd(m.client, branches[m.branchIdx].Name, silent)
+		targetRef := branches[m.branchIdx].Name
+		if !silent && m.commitsRef != targetRef {
+			m.commits = nil
+			m.commitsRef = ""
+			m.syncRightPane()
+		}
+		return loadCommitsWithSilentCmd(m.client, targetRef, silent)
 
 	case tabChanges:
 		files := m.visibleFiles()
@@ -874,6 +891,10 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			return m, m.refreshSelectionCmd()
 		case tabBranches:
 			m.activeTab = tabCommits
+			if m.commitsRef != m.historyRef() {
+				m.commits = nil
+				m.commitsRef = ""
+			}
 			m.syncRightPane()
 			return m, loadCommitsCmd(m.client, m.historyRef())
 		case tabCommits:
@@ -898,6 +919,10 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	case key.Matches(msg, m.keys.Tab3):
 		if m.activeTab != tabCommits {
 			m.activeTab = tabCommits
+			if m.commitsRef != m.historyRef() {
+				m.commits = nil
+				m.commitsRef = ""
+			}
 			m.syncRightPane()
 			return m, loadCommitsCmd(m.client, m.historyRef())
 		}

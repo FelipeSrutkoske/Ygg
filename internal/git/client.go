@@ -974,7 +974,7 @@ func (c *Client) ShowCommit(ctx context.Context, hash string) (string, error) {
 		"show",
 		"--stat",
 		"--patch",
-		"--format=commit %h (%H)%nAutor: %an <%ae>%nData:  %ar%n%n    %s%n",
+		"--format=commit %h (%H)%nAutor: %an%nData:  %ar%n%n    %s%n",
 		hash,
 	)
 	if err != nil {
