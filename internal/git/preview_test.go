@@ -335,6 +335,48 @@ func TestPreviewFileAction_MatchesActualGitStatus(t *testing.T) {
 			action: ActionDiscard,
 		},
 		{
+			name: "AD stage",
+			setup: func(t *testing.T, dir string) FileStatus {
+				writeTestFile(t, dir, "base.txt", "b\n")
+				runGitTest(t, dir, "add", ".")
+				runGitTest(t, dir, "commit", "-m", "init")
+				writeTestFile(t, dir, "n.txt", "v1\n")
+				runGitTest(t, dir, "add", "n.txt")
+				_ = os.Remove(filepath.Join(dir, "n.txt"))
+				sts, _ := NewClient(dir).ListStatus(ctx)
+				return sts[0]
+			},
+			action: ActionStage,
+		},
+		{
+			name: "AD unstage",
+			setup: func(t *testing.T, dir string) FileStatus {
+				writeTestFile(t, dir, "base.txt", "b\n")
+				runGitTest(t, dir, "add", ".")
+				runGitTest(t, dir, "commit", "-m", "init")
+				writeTestFile(t, dir, "n.txt", "v1\n")
+				runGitTest(t, dir, "add", "n.txt")
+				_ = os.Remove(filepath.Join(dir, "n.txt"))
+				sts, _ := NewClient(dir).ListStatus(ctx)
+				return sts[0]
+			},
+			action: ActionUnstage,
+		},
+		{
+			name: "AD discard",
+			setup: func(t *testing.T, dir string) FileStatus {
+				writeTestFile(t, dir, "base.txt", "b\n")
+				runGitTest(t, dir, "add", ".")
+				runGitTest(t, dir, "commit", "-m", "init")
+				writeTestFile(t, dir, "n.txt", "v1\n")
+				runGitTest(t, dir, "add", "n.txt")
+				_ = os.Remove(filepath.Join(dir, "n.txt"))
+				sts, _ := NewClient(dir).ListStatus(ctx)
+				return sts[0]
+			},
+			action: ActionDiscard,
+		},
+		{
 			name: "untracked stage",
 			setup: func(t *testing.T, dir string) FileStatus {
 				writeTestFile(t, dir, "base.txt", "b\n")

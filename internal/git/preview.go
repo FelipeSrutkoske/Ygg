@@ -100,10 +100,28 @@ func previewStageAction(f FileStatus) ActionPreview {
 	}
 
 	switch {
-	case f.IsUntracked || f.IndexStatus == 'A':
+	case f.IsUntracked:
 		p.IndexText = fmt.Sprintf("Novo arquivo '%s' preparado no indice", f.Path)
 		p.WorkText = "Limpo (sem alteracoes nao preparadas)"
 		p.Entries = []EntryPrediction{{Path: f.Path, IndexState: EffectStagedAdded, WorkState: EffectClean}}
+
+	case f.IndexStatus == 'A':
+		switch f.WorkStatus {
+		case 'D':
+			p.IndexText = fmt.Sprintf("Novo arquivo '%s' removido do indice (ausente no disco)", f.Path)
+			p.WorkText = "Limpo (arquivo ausente)"
+			p.Entries = nil
+		case 'M':
+			p.IndexText = fmt.Sprintf("Novo arquivo '%s' preparado no indice com as edicoes atuais", f.Path)
+			p.WorkText = "Limpo (sem alteracoes nao preparadas)"
+			p.Entries = []EntryPrediction{{Path: f.Path, IndexState: EffectStagedAdded, WorkState: EffectClean}}
+		default:
+			p.Allowed = false
+			p.Reason = "arquivo ja esta totalmente preparado no indice"
+			p.IndexText = fmt.Sprintf("Novo arquivo '%s' permanece preparado no indice", f.Path)
+			p.WorkText = "Limpo (sem alteracoes nao preparadas)"
+			p.Entries = []EntryPrediction{{Path: f.Path, IndexState: EffectStagedAdded, WorkState: EffectClean}}
+		}
 
 	case f.IndexStatus == 'R':
 		switch f.WorkStatus {
