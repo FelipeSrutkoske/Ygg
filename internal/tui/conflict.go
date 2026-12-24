@@ -18,6 +18,7 @@ type conflictResolverState struct {
 	diskContent        string
 	diskIsBinary       bool
 	showExternalDiff   bool
+	reviewing          bool
 	isBinary           bool
 	activeBlock        int
 	viewport           viewport.Model
@@ -79,6 +80,11 @@ func (m *Model) syncConflictResolverViewport() {
 
 	if m.conflict.showExternalDiff {
 		m.conflict.viewport.SetContent(m.renderExternalConflictDiff(vpW))
+		return
+	}
+
+	if m.conflict.reviewing {
+		m.conflict.viewport.SetContent(m.renderConflictReview(vpW))
 		return
 	}
 
@@ -337,6 +343,146 @@ func diffLinesUnified(a, b []string) []conflictDiffLine {
 	return out
 }
 
+func compactDiffContext(ops []conflictDiffLine, radius int) (rows []conflictDiffLine, hasChanges bool) {
+	changed := make([]bool, len(ops))
+	for i, op := range ops {
+		if op.op == '+' || op.op == '-' {
+			changed[i] = true
+			hasChanges = true
+		}
+	}
+	if !hasChanges {
+		return nil, false
+	}
+
+	keep := make([]bool, len(ops))
+	for i, isChanged := range changed {
+		if !isChanged {
+			continue
+		}
+		start := max(0, i-radius)
+		end := min(len(ops)-1, i+radius)
+		for k := start; k <= end; k++ {
+			keep[k] = true
+		}
+	}
+
+	inSkip := false
+	for i, op := range ops {
+		if keep[i] {
+			rows = append(rows, op)
+			inSkip = false
+			continue
+		}
+		if !inSkip {
+			rows = append(rows, conflictDiffLine{op: '.', text: "..."})
+			inSkip = true
+		}
+	}
+	return rows, true
+}
+
+func formatConflictCounts(s git.ConflictSummary) string {
+	resWord := "resolvidos"
+	if s.ResolvedBlocks == 1 {
+		resWord = "resolvido"
+	}
+	pendWord := "pendentes"
+	if s.PendingBlocks == 1 {
+		pendWord = "pendente"
+	}
+	incWord := "incompletos"
+	if s.IncompleteBlocks == 1 {
+		incWord = "incompleto"
+	}
+	return fmt.Sprintf("%d %s · %d %s · %d %s", s.ResolvedBlocks, resWord, s.PendingBlocks, pendWord, s.IncompleteBlocks, incWord)
+}
+
+func (m Model) renderOriginDiffPanel(title, originLabel, originText, resolvedText string, width int) string {
+	lines := []string{
+		clampSingleLine(m.styles.modalTitle.Render(truncateText(title, width)), width),
+		m.styles.itemMuted.Render(strings.Repeat("─", width)),
+	}
+	ops := diffLinesUnified(splitDisplayLines(originText), splitDisplayLines(resolvedText))
+	rows, hasChanges := compactDiffContext(ops, 2)
+	if !hasChanges {
+		lines = append(lines, clampSingleLine(m.styles.emptyState.Render(truncateText("Sem diferencas em relacao a "+originLabel+".", width)), width))
+		return strings.Join(lines, "\n")
+	}
+	for _, op := range rows {
+		clean := sanitizeDiffText(op.text)
+		switch op.op {
+		case '-':
+			lines = append(lines, clampSingleLine(m.styles.diffDelLine.Render(padRightDisplayWidth("- "+clean, width)), width))
+		case '+':
+			lines = append(lines, clampSingleLine(m.styles.diffAddLine.Render(padRightDisplayWidth("+ "+clean, width)), width))
+		case '.':
+			lines = append(lines, clampSingleLine(m.styles.itemMuted.Render(fitRunesWidth("  ...", width)), width))
+		default:
+			lines = append(lines, clampSingleLine(m.styles.itemNormal.Render(fitRunesWidth("  "+clean, width)), width))
+		}
+	}
+	return strings.Join(lines, "\n")
+}
+
+func (m Model) renderConflictReview(width int) string {
+	var sections []string
+
+	if m.conflict.file.HasIssues() {
+		sections = append(sections, m.renderConflictIssuesBanner(width), "")
+	}
+
+	if len(m.conflict.file.Blocks) > 0 {
+		sections = append(sections, clampSingleLine(m.styles.diffMeta.Render("Decisoes por bloco:"), width))
+		for i, b := range m.conflict.file.Blocks {
+			line := fmt.Sprintf("  Bloco %d/%d (linha %d): %s", i+1, len(m.conflict.file.Blocks), b.StartLine, conflictChoiceLabel(b.Choice))
+			style := m.styles.itemNormal
+			if b.Choice == git.ChoiceUnresolved {
+				style = m.styles.modalWarn
+			}
+			sections = append(sections, clampSingleLine(style.Render(truncateText(line, width)), width))
+		}
+		sections = append(sections, "")
+	}
+
+	if !m.conflict.file.AllResolved() || m.conflict.file.HasIssues() {
+		sections = append(sections,
+			clampSingleLine(m.styles.modalWarn.Render(truncateText("Resolva todos os blocos pendentes/incompletos para comparar o resultado final e preparar o arquivo.", width)), width),
+			clampSingleLine(m.styles.itemMuted.Render("Pressione [v] ou [Esc] para voltar aos blocos, ou [e] para abrir no $EDITOR."), width),
+		)
+		return strings.Join(sections, "\n")
+	}
+
+	resolved, err := m.conflict.file.BuildResolvedContent()
+	if err != nil {
+		sections = append(sections, clampSingleLine(m.styles.modalWarn.Render(truncateText(err.Error(), width)), width))
+		return strings.Join(sections, "\n")
+	}
+	oursText, theirsText := m.conflict.file.BuildOriginContents()
+	oursLabel := "HEAD"
+	theirsLabel := "incoming"
+	if len(m.conflict.file.Blocks) > 0 {
+		oursLabel = m.conflict.file.Blocks[0].OursLabel
+		theirsLabel = m.conflict.file.Blocks[0].TheirsLabel
+	}
+
+	oursPanelTitle := fmt.Sprintf("Resultado vs Sua versao (%s)", oursLabel)
+	theirsPanelTitle := fmt.Sprintf("Resultado vs Versao recebida (%s)", theirsLabel)
+	if width >= 96 {
+		colW := max(24, (width-2)/2)
+		left := m.renderOriginDiffPanel(oursPanelTitle, "Sua versao", oursText, resolved, colW)
+		right := m.renderOriginDiffPanel(theirsPanelTitle, "Versao recebida", theirsText, resolved, colW)
+		sections = append(sections, lipgloss.JoinHorizontal(lipgloss.Top, left, "  ", right))
+	} else {
+		sections = append(sections,
+			m.renderOriginDiffPanel(oursPanelTitle, "Sua versao", oursText, resolved, width),
+			"",
+			m.renderOriginDiffPanel(theirsPanelTitle, "Versao recebida", theirsText, resolved, width),
+		)
+	}
+	return strings.Join(sections, "\n")
+}
+
 func (m Model) renderExternalConflictDiff(width int) string {
 	lines := []string{
 		clampSingleLine(m.styles.modalWarn.Render("Comparacao: versao carregada no resolvedor (-) vs disco atual (+)"), width),
@@ -405,6 +551,13 @@ func (m Model) handleConflictResolverKey(msg tea.KeyPressMsg) (tea.Model, tea.Cm
 			m.conflict.viewport.GotoTop()
 			return m, nil
 		}
+		if m.conflict.reviewing {
+			m.conflict.reviewing = false
+			m.conflict.feedback = ""
+			m.syncConflictResolverViewport()
+			m.conflict.viewport.GotoTop()
+			return m, nil
+		}
 		m.modal = modalNone
 		return m, nil
 	}
@@ -448,7 +601,13 @@ func (m Model) handleConflictResolverKey(msg tea.KeyPressMsg) (tea.Model, tea.Cm
 	}
 
 	if !m.conflict.isBinary && m.conflict.file.HasIssues() && len(m.conflict.file.Blocks) == 0 {
-		if k == "enter" || k == "s" || k == "1" || k == "2" || k == "3" {
+		switch k {
+		case "v":
+			m.conflict.reviewing = !m.conflict.reviewing
+			m.conflict.feedback = ""
+			m.syncConflictResolverViewport()
+			m.conflict.viewport.GotoTop()
+		case "enter", "s", "1", "2", "3":
 			iss := m.conflict.file.Issues[0]
 			m.conflict.feedback = fmt.Sprintf("Conflito incompleto (linha %d): revise manualmente no $EDITOR ('e').", iss.StartLine)
 			m.syncConflictResolverViewport()
@@ -470,6 +629,50 @@ func (m Model) handleConflictResolverKey(msg tea.KeyPressMsg) (tea.Model, tea.Cm
 		return m, nil
 	}
 
+	if m.conflict.reviewing {
+		switch k {
+		case "v":
+			m.conflict.reviewing = false
+			m.conflict.feedback = ""
+			m.syncConflictResolverViewport()
+			m.conflict.viewport.GotoTop()
+		case "up", "k":
+			m.conflict.viewport.ScrollUp(1)
+		case "down", "j":
+			m.conflict.viewport.ScrollDown(1)
+		case "pgup", "ctrl+u", "K":
+			m.conflict.viewport.HalfPageUp()
+		case "pgdown", "ctrl+d", "J":
+			m.conflict.viewport.HalfPageDown()
+		case "g", "home":
+			m.conflict.viewport.GotoTop()
+		case "G", "end":
+			m.conflict.viewport.GotoBottom()
+		case "enter", "s":
+			if m.conflict.file.HasIssues() {
+				iss := m.conflict.file.Issues[0]
+				m.conflict.feedback = fmt.Sprintf("Finalizacao guiada bloqueada: conflito incompleto na linha %d (%s). Use [e] $EDITOR.", iss.StartLine, iss.Message)
+				m.syncConflictResolverViewport()
+				return m, nil
+			}
+			if !m.conflict.file.AllResolved() {
+				s := m.conflict.file.Summary()
+				m.conflict.feedback = fmt.Sprintf("Ainda ha %d bloco(s) pendente(s) — volte com [v]/[Esc] para concluir.", s.PendingBlocks)
+				m.syncConflictResolverViewport()
+				return m, nil
+			}
+			resolved, err := m.conflict.file.BuildResolvedContent()
+			if err != nil {
+				m.conflict.feedback = err.Error()
+				m.syncConflictResolverViewport()
+				return m, nil
+			}
+			m.loading = true
+			return m, tea.Batch(m.spinner.Tick, saveResolvedConflictCmd(m.client, path, m.conflict.fileVersion, resolved))
+		}
+		return m, nil
+	}
+
 	applyChoice := func(choice git.ConflictChoice) {
 		m.conflict.file.ResolveBlock(m.conflict.activeBlock, choice)
 		m.conflict.feedback = ""
@@ -481,6 +684,11 @@ func (m Model) handleConflictResolverKey(msg tea.KeyPressMsg) (tea.Model, tea.Cm
 	}
 
 	switch k {
+	case "v":
+		m.conflict.reviewing = true
+		m.conflict.feedback = ""
+		m.syncConflictResolverViewport()
+		m.conflict.viewport.GotoTop()
 	case "1":
 		applyChoice(git.ChoiceOurs)
 	case "2":
@@ -493,11 +701,11 @@ func (m Model) handleConflictResolverKey(msg tea.KeyPressMsg) (tea.Model, tea.Cm
 		m.syncConflictResolverViewport()
 	case "A":
 		m.conflict.file.ResolveAll(git.ChoiceOurs)
-		m.conflict.feedback = "Todos marcados como Sua versao — pressione Enter para salvar"
+		m.conflict.feedback = "Todos marcados como Sua versao — pressione Enter para conferir"
 		m.syncConflictResolverViewport()
 	case "T":
 		m.conflict.file.ResolveAll(git.ChoiceTheirs)
-		m.conflict.feedback = "Todos marcados como Versao recebida — pressione Enter para salvar"
+		m.conflict.feedback = "Todos marcados como Versao recebida — pressione Enter para conferir"
 		m.syncConflictResolverViewport()
 	case "n", "tab", "right":
 		if m.conflict.activeBlock < len(m.conflict.file.Blocks)-1 {
@@ -535,9 +743,9 @@ func (m Model) handleConflictResolverKey(msg tea.KeyPressMsg) (tea.Model, tea.Cm
 		if !m.conflict.file.AllResolved() {
 			rem := len(m.conflict.file.Blocks) - m.conflict.file.ResolvedCount()
 			if rem == 1 {
-				m.conflict.feedback = "Ainda falta 1 conflito — resolva todos antes de salvar"
+				m.conflict.feedback = "Ainda falta 1 conflito — resolva todos antes de conferir"
 			} else {
-				m.conflict.feedback = fmt.Sprintf("Ainda faltam %d conflitos — resolva todos antes de salvar", rem)
+				m.conflict.feedback = fmt.Sprintf("Ainda faltam %d conflitos — resolva todos antes de conferir", rem)
 			}
 			if next := m.conflict.file.NextUnresolved(0); next >= 0 {
 				m.conflict.activeBlock = next
@@ -546,14 +754,11 @@ func (m Model) handleConflictResolverKey(msg tea.KeyPressMsg) (tea.Model, tea.Cm
 			m.conflict.viewport.GotoTop()
 			return m, nil
 		}
-		resolved, err := m.conflict.file.BuildResolvedContent()
-		if err != nil {
-			m.conflict.feedback = err.Error()
-			m.syncConflictResolverViewport()
-			return m, nil
-		}
-		m.loading = true
-		return m, tea.Batch(m.spinner.Tick, saveResolvedConflictCmd(m.client, path, m.conflict.fileVersion, resolved))
+		m.conflict.reviewing = true
+		m.conflict.feedback = "Confira as diferencas com as duas origens — Enter/s para preparar ou v/Esc para voltar."
+		m.syncConflictResolverViewport()
+		m.conflict.viewport.GotoTop()
+		return m, nil
 	}
 	return m, nil
 }
@@ -565,36 +770,26 @@ func (m Model) renderConflictResolverModal() string {
 	innerH := max(4, modalH-2)
 
 	title := fmt.Sprintf("Resolver Conflitos :: %s", m.conflict.file.Path)
-
-	var progressBadge string
-	total := len(m.conflict.file.Blocks)
-	if !m.conflict.isBinary && m.conflict.file.HasIssues() {
-		progressBadge = m.styles.conflictPendingBadge.Render(fmt.Sprintf("⚠ %d incompleto(s) — revise no $EDITOR", len(m.conflict.file.Issues)))
-	} else if !m.conflict.isBinary && total > 0 {
-		resolved := m.conflict.file.ResolvedCount()
-		var dots strings.Builder
-		for i, b := range m.conflict.file.Blocks {
-			if i > 0 {
-				dots.WriteByte(' ')
-			}
-			if b.Choice != git.ChoiceUnresolved {
-				dots.WriteString("●")
-			} else {
-				dots.WriteString("○")
-			}
-		}
-		if resolved == total && !m.conflict.externallyModified {
-			progressBadge = m.styles.conflictResolvedBadge.Render(fmt.Sprintf("✓ %d/%d resolvidos — Enter para salvar", resolved, total))
-		} else {
-			progressBadge = m.styles.conflictPendingBadge.Render(fmt.Sprintf("%s  %d/%d resolvidos", dots.String(), resolved, total))
-		}
+	if m.conflict.reviewing {
+		title = fmt.Sprintf("Conferencia :: %s", m.conflict.file.Path)
 	}
 
-	badgeW := lipgloss.Width(progressBadge)
-	titleMaxW := max(12, innerW-badgeW-2)
+	var progressSummary string
+	total := len(m.conflict.file.Blocks)
+	if !m.conflict.isBinary && (total > 0 || m.conflict.file.HasIssues()) {
+		s := m.conflict.file.Summary()
+		progressSummary = formatConflictCounts(s)
+	}
+
+	summaryW := lipgloss.Width(progressSummary)
+	titleMaxW := max(12, innerW-summaryW-3)
 	headerLine := m.styles.modalTitle.Render(truncateText(title, titleMaxW))
-	if progressBadge != "" {
-		headerLine = clampSingleLine(headerLine+"  "+progressBadge, innerW)
+	if progressSummary != "" {
+		summaryStyle := m.styles.itemMuted
+		if m.conflict.file.HasIssues() {
+			summaryStyle = m.styles.modalWarn
+		}
+		headerLine = clampSingleLine(headerLine+"   "+summaryStyle.Render(progressSummary), innerW)
 	} else {
 		headerLine = clampSingleLine(headerLine, innerW)
 	}
@@ -607,12 +802,18 @@ func (m Model) renderConflictResolverModal() string {
 		parts = append(parts, clampSingleLine(m.styles.modalWarn.Render(truncateText(m.conflict.feedback, innerW)), innerW))
 	}
 
-	controls := "[1] Sua  [2] Recebida  [3] Ambas  [u] Desfazer  [n/N] Conflito  [A/T] Todos  [Enter] Salvar  [e] $EDITOR  [Esc] Voltar"
+	controls := "[1] Sua  [2] Recebida  [3] Ambas  [u] Desfazer  [n/N] Conflito  [v] Conferir  [A/T] Todos  [Enter] Conferir  [e] $EDITOR  [Esc] Voltar"
 	if m.conflict.externallyModified {
 		controls = "[c] Comparar  [r] Recarregar  [e] $EDITOR  [Esc] Voltar"
+	} else if m.conflict.reviewing {
+		if m.conflict.file.AllResolved() && !m.conflict.file.HasIssues() {
+			controls = "[Enter/s] Preparar  [v/Esc] Voltar  [e] $EDITOR  [j/k] Rolar"
+		} else {
+			controls = "[v/Esc] Voltar  [e] $EDITOR  [j/k] Rolar"
+		}
 	} else if m.conflict.isBinary || total == 0 {
 		if !m.conflict.isBinary && m.conflict.file.HasIssues() {
-			controls = "[e] Abrir no $EDITOR  [Esc] Voltar"
+			controls = "[v] Conferencia  [e] Abrir no $EDITOR  [Esc] Voltar"
 		} else {
 			controls = "[1] Manter nossa versao  [2] Aceitar recebida  [e] $EDITOR  [Esc] Voltar"
 		}

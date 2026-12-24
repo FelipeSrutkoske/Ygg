@@ -81,11 +81,17 @@ func TestConflictResolver_StepByStepAndAutoAdvance(t *testing.T) {
 		t.Fatalf("expected AllResolved=true")
 	}
 
-	// Enter saves resolved file -> keeps modal open while saving, then closes on conflictSaveDoneMsg
+	// First Enter opens pre-stage review (does not save yet); second Enter confirms save.
+	updated, reviewCmd := m.Update(keySpecial(tea.KeyEnter))
+	m = updated.(Model)
+	if reviewCmd != nil || !m.conflict.reviewing {
+		t.Fatalf("expected first Enter to open review step without saving, got cmd=%v reviewing=%v", reviewCmd != nil, m.conflict.reviewing)
+	}
+
 	updated, cmd = m.Update(keySpecial(tea.KeyEnter))
 	m = updated.(Model)
 	if cmd == nil {
-		t.Fatalf("expected non-nil saveResolvedConflictCmd on Enter when all resolved")
+		t.Fatalf("expected non-nil saveResolvedConflictCmd on confirming review")
 	}
 	if !m.loading || m.modal != modalConflictResolver {
 		t.Fatalf("expected loading=true and modal open while save completes, got loading=%v modal=%v", m.loading, m.modal)
@@ -180,13 +186,18 @@ func TestConflictResolver_ExternalModificationBlocksSaveAndCompares(t *testing.T
 	raw := "top\n<<<<<<< HEAD\nours\n=======\ntheirs\n>>>>>>> feat\nbottom\n"
 	m.openConflictResolver("app.txt", raw, "ver-original", false)
 
-	// Resolve block and simulate external modification error on save.
+	// Resolve block, enter review step, then confirm save and simulate external modification error.
 	updated, _ := m.Update(keyRune('1'))
 	m = updated.(Model)
+	updated, reviewCmd := m.Update(keySpecial(tea.KeyEnter))
+	m = updated.(Model)
+	if reviewCmd != nil || !m.conflict.reviewing {
+		t.Fatalf("expected review step before save")
+	}
 	updated, saveCmd := m.Update(keySpecial(tea.KeyEnter))
 	m = updated.(Model)
 	if saveCmd == nil {
-		t.Fatalf("expected saveCmd when resolved")
+		t.Fatalf("expected saveCmd when confirming review")
 	}
 	if m.modal != modalConflictResolver {
 		t.Fatalf("expected modalConflictResolver to stay open until save completes")
@@ -278,5 +289,153 @@ func TestConflictResolver_IncompleteBlockDisablesGuidedSave(t *testing.T) {
 		if cmd != nil {
 			t.Fatalf("expected fallback key %q blocked for malformed conflict file", string(k))
 		}
+	}
+}
+
+func TestConflictResolver_ReviewStepComparesBothOriginsAndCountsBlocks(t *testing.T) {
+	raw := strings.Join([]string{
+		"pkg header",
+		"<<<<<<< HEAD",
+		"onlyOurs := 1",
+		"=======",
+		"onlyTheirs := 2",
+		">>>>>>> feat/x",
+		"middle",
+		"<<<<<<< HEAD",
+		"keepA()",
+		"=======",
+		"keepB()",
+		">>>>>>> feat/x",
+		"footer",
+		"",
+	}, "\n")
+
+	m := setupLoadedTestModel()
+	m.openConflictResolver("main.go", raw, "v1", false)
+
+	// Resolve block 0 as Ours, then inspect conference early with 'v'.
+	updated, _ := m.Update(keyRune('1'))
+	m = updated.(Model)
+	updated, cmd := m.Update(keyRune('v'))
+	m = updated.(Model)
+	if cmd != nil || !m.conflict.reviewing {
+		t.Fatalf("expected reviewing=true and nil cmd after 'v'")
+	}
+	earlyView := ansiSeqRe.ReplaceAllString(m.renderConflictResolverModal(), "")
+	for _, want := range []string{"1 resolvido", "1 pendente", "0 incompletos", "Pendente", "$EDITOR"} {
+		if !strings.Contains(earlyView, want) {
+			t.Errorf("early review missing %q:\n%s", want, earlyView)
+		}
+	}
+	// Confirming while pending is blocked.
+	updated, blockedCmd := m.Update(keySpecial(tea.KeyEnter))
+	m = updated.(Model)
+	if blockedCmd != nil {
+		t.Fatalf("expected nil cmd when confirming with pending blocks")
+	}
+
+	// Esc exits review back to editing while preserving block 0 choice.
+	updated, _ = m.Update(keySpecial(tea.KeyEscape))
+	m = updated.(Model)
+	if m.conflict.reviewing || m.modal != modalConflictResolver || m.conflict.file.Blocks[0].Choice != git.ChoiceOurs {
+		t.Fatalf("expected return to editor preserving ChoiceOurs")
+	}
+
+	// Resolve block 1 as Both, then Enter opens pre-stage review (no write yet).
+	updated, _ = m.Update(keyRune('3'))
+	m = updated.(Model)
+	updated, firstEnterCmd := m.Update(keySpecial(tea.KeyEnter))
+	m = updated.(Model)
+	if firstEnterCmd != nil || !m.conflict.reviewing {
+		t.Fatalf("expected first Enter to enter review mode without staging")
+	}
+
+	for _, sz := range []struct{ w, h int }{{120, 36}, {80, 24}} {
+		updated, _ = m.Update(tea.WindowSizeMsg{Width: sz.w, Height: sz.h})
+		m = updated.(Model)
+		modalView := ansiSeqRe.ReplaceAllString(m.renderConflictResolverModal(), "")
+		bodyView := ansiSeqRe.ReplaceAllString(m.renderConflictReview(max(24, m.conflict.viewport.Width())), "")
+		for _, want := range []string{"2 resolvidos", "0 pendentes", "0 incompletos", "$EDITOR", "main.go"} {
+			if !strings.Contains(modalView, want) {
+				t.Errorf("%dx%d review modal chrome missing %q:\n%s", sz.w, sz.h, want, modalView)
+			}
+		}
+		for _, want := range []string{
+			"Sua versao",
+			"Ambas as versoes",
+			"Resultado vs Sua versao (HEAD)",
+			"Resultado vs Versao recebida (feat/x)",
+			"onlyOurs := 1",
+			"onlyTheirs := 2",
+			"keepA()",
+			"keepB()",
+		} {
+			if !strings.Contains(bodyView, want) {
+				t.Errorf("%dx%d review body missing %q:\n%s", sz.w, sz.h, want, bodyView)
+			}
+		}
+		if sz.w == 120 {
+			// On wide terminals both origin panels appear side-by-side without scrolling.
+			for _, want := range []string{"Resultado vs Sua versao (HEAD)", "Resultado vs Versao recebida (feat/x)", "onlyOurs := 1", "onlyTheirs := 2"} {
+				if !strings.Contains(modalView, want) {
+					t.Errorf("120x36 side-by-side review modal missing %q:\n%s", want, modalView)
+				}
+			}
+		}
+	}
+
+	// External editor remains available in review step.
+	_, editorCmd := m.Update(keyRune('e'))
+	if editorCmd == nil {
+		t.Fatalf("expected 'e' in review step to return openEditorCmd")
+	}
+
+	// Second Enter confirms and triggers saveResolvedConflictCmd.
+	updated, saveCmd := m.Update(keySpecial(tea.KeyEnter))
+	m = updated.(Model)
+	if saveCmd == nil || !m.loading {
+		t.Fatalf("expected saveCmd and loading=true on confirming review")
+	}
+	updated, reloadCmd := m.Update(conflictSaveDoneMsg{path: "main.go"})
+	m = updated.(Model)
+	if m.modal != modalNone || reloadCmd == nil {
+		t.Fatalf("expected modal closed and reload after save succeeds")
+	}
+}
+
+func TestConflictResolver_ReviewStepIncompleteAndNoDiff(t *testing.T) {
+	// Incomplete block count shown in review and confirm blocked.
+	rawBroken := "<<<<<<< HEAD\na\n=======\nb\n>>>>>>> feat\n<<<<<<< HEAD\nx\n=======\ny\n"
+	m := setupLoadedTestModel()
+	m.openConflictResolver("broken.txt", rawBroken, "v1", false)
+	updated, _ := m.Update(keyRune('1'))
+	m = updated.(Model)
+	updated, _ = m.Update(keyRune('v'))
+	m = updated.(Model)
+	brokenView := ansiSeqRe.ReplaceAllString(m.renderConflictResolverModal(), "")
+	for _, want := range []string{"1 resolvido", "0 pendentes", "1 incompleto"} {
+		if !strings.Contains(brokenView, want) {
+			t.Errorf("incomplete review missing %q:\n%s", want, brokenView)
+		}
+	}
+	_, cmd := m.Update(keySpecial(tea.KeyEnter))
+	if cmd != nil {
+		t.Fatalf("expected confirm blocked in review with incomplete block")
+	}
+
+	// Choosing only Ours explicitly reports no diff against Sua versao.
+	rawClean := "top\n<<<<<<< HEAD\noursLine\n=======\ntheirsLine\n>>>>>>> feat\nbottom\n"
+	m2 := setupLoadedTestModel()
+	m2.openConflictResolver("clean.txt", rawClean, "v1", false)
+	updated, _ = m2.Update(keyRune('1'))
+	m2 = updated.(Model)
+	updated, _ = m2.Update(keySpecial(tea.KeyEnter))
+	m2 = updated.(Model)
+	cleanView := ansiSeqRe.ReplaceAllString(m2.renderConflictResolverModal(), "")
+	if !strings.Contains(cleanView, "Sem diferencas em relacao a Sua versao") {
+		t.Errorf("expected no-diff message vs Sua versao:\n%s", cleanView)
+	}
+	if !strings.Contains(cleanView, "oursLine") || !strings.Contains(cleanView, "theirsLine") {
+		t.Errorf("expected diff against Versao recebida:\n%s", cleanView)
 	}
 }

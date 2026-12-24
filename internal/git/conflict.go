@@ -322,6 +322,52 @@ func (cf *ConflictFile) ResolveAll(choice ConflictChoice) {
 	}
 }
 
+// ConflictSummary holds explicit counts of resolved, pending, and incomplete conflict regions.
+type ConflictSummary struct {
+	TotalBlocks      int
+	ResolvedBlocks   int
+	PendingBlocks    int
+	IncompleteBlocks int
+}
+
+// Summary returns counts of total, resolved, pending, and incomplete conflict blocks.
+func (cf *ConflictFile) Summary() ConflictSummary {
+	resolved := cf.ResolvedCount()
+	total := len(cf.Blocks)
+	return ConflictSummary{
+		TotalBlocks:      total,
+		ResolvedBlocks:   resolved,
+		PendingBlocks:    total - resolved,
+		IncompleteBlocks: len(cf.Issues),
+	}
+}
+
+func (cf *ConflictFile) buildWithSelector(selectLines func(ConflictBlock) []string) string {
+	var outLines []string
+	for _, seg := range cf.Segments {
+		if !seg.IsBlock {
+			outLines = append(outLines, seg.Lines...)
+			continue
+		}
+		outLines = append(outLines, selectLines(cf.Blocks[seg.BlockIdx])...)
+	}
+	if len(outLines) == 0 {
+		return ""
+	}
+	res := strings.Join(outLines, cf.LineEnding)
+	if cf.HasTrailingNewline {
+		res += cf.LineEnding
+	}
+	return res
+}
+
+// BuildOriginContents reconstructs full file contents keeping only ours or only theirs for every complete block.
+func (cf *ConflictFile) BuildOriginContents() (ours, theirs string) {
+	ours = cf.buildWithSelector(func(b ConflictBlock) []string { return b.OursLines })
+	theirs = cf.buildWithSelector(func(b ConflictBlock) []string { return b.TheirsLines })
+	return ours, theirs
+}
+
 // BuildResolvedContent reconstructs the resolved file text, returning an error if any block is unresolved or malformed.
 func (cf *ConflictFile) BuildResolvedContent() (string, error) {
 	if cf.HasIssues() {
@@ -331,32 +377,20 @@ func (cf *ConflictFile) BuildResolvedContent() (string, error) {
 		return "", errUnresolvedConflicts
 	}
 
-	var outLines []string
-	for _, seg := range cf.Segments {
-		if !seg.IsBlock {
-			outLines = append(outLines, seg.Lines...)
-			continue
-		}
-		b := cf.Blocks[seg.BlockIdx]
+	res := cf.buildWithSelector(func(b ConflictBlock) []string {
 		switch b.Choice {
 		case ChoiceOurs:
-			outLines = append(outLines, b.OursLines...)
+			return b.OursLines
 		case ChoiceTheirs:
-			outLines = append(outLines, b.TheirsLines...)
+			return b.TheirsLines
 		case ChoiceBoth:
-			outLines = append(outLines, b.OursLines...)
-			outLines = append(outLines, b.TheirsLines...)
+			combined := make([]string, 0, len(b.OursLines)+len(b.TheirsLines))
+			combined = append(combined, b.OursLines...)
+			combined = append(combined, b.TheirsLines...)
+			return combined
 		default:
-			return "", errUnresolvedConflicts
+			return nil
 		}
-	}
-
-	if len(outLines) == 0 {
-		return "", nil
-	}
-	res := strings.Join(outLines, cf.LineEnding)
-	if cf.HasTrailingNewline {
-		res += cf.LineEnding
-	}
+	})
 	return res, nil
 }

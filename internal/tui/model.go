@@ -561,6 +561,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			var changedErr *git.ConflictFileChangedError
 			if errors.As(msg.err, &changedErr) {
 				m.conflict.externallyModified = true
+				m.conflict.reviewing = false
 				m.conflict.diskContent = changedErr.DiskContent
 				m.conflict.diskIsBinary = changedErr.IsBinary
 				m.conflict.showExternalDiff = false
@@ -570,6 +571,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			if errors.Is(msg.err, git.ErrConflictFileChanged) {
 				m.conflict.externallyModified = true
+				m.conflict.reviewing = false
 				m.conflict.feedback = "Arquivo alterado externamente! Nada foi gravado. [r] Recarregar  [e] $EDITOR"
 				m.syncConflictResolverViewport()
 				return m, nil

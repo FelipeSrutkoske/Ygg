@@ -301,3 +301,46 @@ func TestParseConflictFile_IncompleteAndMalformedBlocks(t *testing.T) {
 		})
 	}
 }
+
+func TestConflictFile_SummaryAndOriginContents(t *testing.T) {
+	raw := strings.Join([]string{
+		"header",
+		"<<<<<<< HEAD",
+		"ours 1",
+		"=======",
+		"theirs 1",
+		">>>>>>> feat",
+		"middle",
+		"<<<<<<< HEAD",
+		"ours 2",
+		"=======",
+		"theirs 2",
+		">>>>>>> feat",
+		"<<<<<<< HEAD",
+		"truncated",
+		"=======",
+		"missing end",
+	}, "\n") + "\n"
+
+	cf := ParseConflictFile("f.go", raw)
+	s := cf.Summary()
+	if s.TotalBlocks != 2 || s.ResolvedBlocks != 0 || s.PendingBlocks != 2 || s.IncompleteBlocks != 1 {
+		t.Fatalf("unexpected initial summary: %+v", s)
+	}
+	cf.ResolveBlock(0, ChoiceOurs)
+	s = cf.Summary()
+	if s.ResolvedBlocks != 1 || s.PendingBlocks != 1 || s.IncompleteBlocks != 1 {
+		t.Fatalf("unexpected partial summary: %+v", s)
+	}
+
+	// Clean CRLF file with no trailing newline preserves formatting in origin outputs.
+	cleanRaw := "top\r\n<<<<<<< HEAD\r\noursA\r\n=======\r\ntheirsA\r\n>>>>>>> topic\r\nend"
+	clean := ParseConflictFile("w.txt", cleanRaw)
+	ours, theirs := clean.BuildOriginContents()
+	if ours != "top\r\noursA\r\nend" {
+		t.Fatalf("unexpected ours content: %q", ours)
+	}
+	if theirs != "top\r\ntheirsA\r\nend" {
+		t.Fatalf("unexpected theirs content: %q", theirs)
+	}
+}
