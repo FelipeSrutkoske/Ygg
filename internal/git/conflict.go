@@ -5,7 +5,17 @@ import (
 	"strings"
 )
 
-var errUnresolvedConflicts = errors.New("existem blocos de conflito pendentes")
+var (
+	errUnresolvedConflicts = errors.New("existem blocos de conflito pendentes")
+	// ErrMalformedConflict indicates incomplete or malformed conflict markers that require manual review.
+	ErrMalformedConflict = errors.New("existem blocos de conflito incompletos ou malformados; revise manualmente no $EDITOR")
+)
+
+// ConflictIssue describes an incomplete or malformed conflict marker region.
+type ConflictIssue struct {
+	StartLine int
+	Message   string
+}
 
 // ConflictChoice represents the resolution selected for a single conflict block.
 type ConflictChoice int
@@ -42,8 +52,25 @@ type ConflictFile struct {
 	Path               string
 	Segments           []ConflictSegment
 	Blocks             []ConflictBlock
+	Issues             []ConflictIssue
 	LineEnding         string
 	HasTrailingNewline bool
+}
+
+func isConflictStartMarker(line string) bool {
+	return line == "<<<<<<<" || strings.HasPrefix(line, "<<<<<<< ")
+}
+
+func isConflictBaseMarker(line string) bool {
+	return line == "|||||||" || strings.HasPrefix(line, "||||||| ")
+}
+
+func isConflictSepMarker(line string) bool {
+	return line == "======="
+}
+
+func isConflictEndMarker(line string) bool {
+	return line == ">>>>>>>" || strings.HasPrefix(line, ">>>>>>> ")
 }
 
 // ParseConflictFile parses standard diff2 and diff3/zdiff3 conflict markers from content.
@@ -90,51 +117,118 @@ func ParseConflictFile(path, content string) ConflictFile {
 		normalBuf = normalBuf[:0]
 	}
 
+	addIssue := func(lineNum int, msg string) {
+		cf.Issues = append(cf.Issues, ConflictIssue{
+			StartLine: lineNum,
+			Message:   msg,
+		})
+	}
+
+	startBlock := func(line string, lineNum int) {
+		flushNormal()
+		label := strings.TrimSpace(strings.TrimPrefix(line, "<<<<<<<"))
+		if label == "" {
+			label = "HEAD"
+		}
+		curBlock = ConflictBlock{
+			Index:     len(cf.Blocks),
+			StartLine: lineNum,
+			OursLabel: label,
+		}
+		rawBlockBuf = []string{line}
+		state = stateOurs
+	}
+
 	for i, rawLine := range rawLines {
 		line := strings.TrimSuffix(rawLine, "\r")
 		lineNum := i + 1
 
 		switch state {
 		case stateNormal:
-			if strings.HasPrefix(line, "<<<<<<<") {
-				flushNormal()
-				label := strings.TrimSpace(strings.TrimPrefix(line, "<<<<<<<"))
-				if label == "" {
-					label = "HEAD"
-				}
-				curBlock = ConflictBlock{
-					Index:     len(cf.Blocks),
-					StartLine: lineNum,
-					OursLabel: label,
-				}
-				rawBlockBuf = []string{line}
-				state = stateOurs
-			} else {
+			switch {
+			case isConflictStartMarker(line):
+				startBlock(line, lineNum)
+			case isConflictBaseMarker(line):
+				addIssue(lineNum, "marcador diff3 '|||||||' sem abertura '<<<<<<<'")
+				normalBuf = append(normalBuf, line)
+			case isConflictSepMarker(line):
+				addIssue(lineNum, "separador '=======' sem abertura '<<<<<<<'")
+				normalBuf = append(normalBuf, line)
+			case isConflictEndMarker(line):
+				addIssue(lineNum, "marcador final '>>>>>>>' sem abertura '<<<<<<<'")
+				normalBuf = append(normalBuf, line)
+			default:
 				normalBuf = append(normalBuf, line)
 			}
 
 		case stateOurs:
-			rawBlockBuf = append(rawBlockBuf, line)
 			switch {
-			case strings.HasPrefix(line, "|||||||"):
+			case isConflictStartMarker(line):
+				addIssue(curBlock.StartLine, "bloco de conflito incompleto antes de novo marcador '<<<<<<<'")
+				normalBuf = append(normalBuf, rawBlockBuf...)
+				rawBlockBuf = nil
+				curBlock = ConflictBlock{}
+				startBlock(line, lineNum)
+			case isConflictEndMarker(line):
+				rawBlockBuf = append(rawBlockBuf, line)
+				addIssue(curBlock.StartLine, "bloco de conflito sem separador '======='")
+				normalBuf = append(normalBuf, rawBlockBuf...)
+				rawBlockBuf = nil
+				curBlock = ConflictBlock{}
+				state = stateNormal
+			case isConflictBaseMarker(line):
+				rawBlockBuf = append(rawBlockBuf, line)
 				state = stateBase
-			case strings.HasPrefix(line, "======="):
+			case isConflictSepMarker(line):
+				rawBlockBuf = append(rawBlockBuf, line)
 				state = stateTheirs
 			default:
+				rawBlockBuf = append(rawBlockBuf, line)
 				curBlock.OursLines = append(curBlock.OursLines, line)
 			}
 
 		case stateBase:
-			rawBlockBuf = append(rawBlockBuf, line)
-			if strings.HasPrefix(line, "=======") {
+			switch {
+			case isConflictStartMarker(line):
+				addIssue(curBlock.StartLine, "bloco de conflito diff3 incompleto antes de novo marcador '<<<<<<<'")
+				normalBuf = append(normalBuf, rawBlockBuf...)
+				rawBlockBuf = nil
+				curBlock = ConflictBlock{}
+				startBlock(line, lineNum)
+			case isConflictBaseMarker(line):
+				rawBlockBuf = append(rawBlockBuf, line)
+				addIssue(lineNum, "marcador diff3 '|||||||' duplicado no bloco")
+			case isConflictEndMarker(line):
+				rawBlockBuf = append(rawBlockBuf, line)
+				addIssue(curBlock.StartLine, "bloco de conflito diff3 sem separador '======='")
+				normalBuf = append(normalBuf, rawBlockBuf...)
+				rawBlockBuf = nil
+				curBlock = ConflictBlock{}
+				state = stateNormal
+			case isConflictSepMarker(line):
+				rawBlockBuf = append(rawBlockBuf, line)
 				state = stateTheirs
-			} else {
+			default:
+				rawBlockBuf = append(rawBlockBuf, line)
 				curBlock.BaseLines = append(curBlock.BaseLines, line)
 			}
 
 		case stateTheirs:
-			rawBlockBuf = append(rawBlockBuf, line)
-			if strings.HasPrefix(line, ">>>>>>>") {
+			switch {
+			case isConflictStartMarker(line):
+				addIssue(curBlock.StartLine, "bloco de conflito sem marcador final '>>>>>>>' antes de novo '<<<<<<<'")
+				normalBuf = append(normalBuf, rawBlockBuf...)
+				rawBlockBuf = nil
+				curBlock = ConflictBlock{}
+				startBlock(line, lineNum)
+			case isConflictBaseMarker(line):
+				rawBlockBuf = append(rawBlockBuf, line)
+				addIssue(lineNum, "marcador diff3 '|||||||' inesperado apos '======='")
+			case isConflictSepMarker(line):
+				rawBlockBuf = append(rawBlockBuf, line)
+				addIssue(lineNum, "separador '=======' duplicado no bloco")
+			case isConflictEndMarker(line):
+				rawBlockBuf = append(rawBlockBuf, line)
 				label := strings.TrimSpace(strings.TrimPrefix(line, ">>>>>>>"))
 				if label == "" {
 					label = "incoming"
@@ -151,18 +245,32 @@ func ParseConflictFile(path, content string) ConflictFile {
 				curBlock = ConflictBlock{}
 				rawBlockBuf = nil
 				state = stateNormal
-			} else {
+			default:
+				rawBlockBuf = append(rawBlockBuf, line)
 				curBlock.TheirsLines = append(curBlock.TheirsLines, line)
 			}
 		}
 	}
 
 	if state != stateNormal && len(rawBlockBuf) > 0 {
+		switch state {
+		case stateOurs:
+			addIssue(curBlock.StartLine, "bloco de conflito incompleto (faltam '=======' e '>>>>>>>')")
+		case stateBase:
+			addIssue(curBlock.StartLine, "bloco de conflito diff3 incompleto (faltam '=======' e '>>>>>>>')")
+		case stateTheirs:
+			addIssue(curBlock.StartLine, "bloco de conflito incompleto (falta marcador final '>>>>>>>')")
+		}
 		normalBuf = append(normalBuf, rawBlockBuf...)
 	}
 	flushNormal()
 
 	return cf
+}
+
+// HasIssues reports whether incomplete or malformed conflict markers were detected.
+func (cf *ConflictFile) HasIssues() bool {
+	return len(cf.Issues) > 0
 }
 
 // ResolvedCount returns how many conflict blocks have a non-empty resolution choice.
@@ -176,9 +284,9 @@ func (cf *ConflictFile) ResolvedCount() int {
 	return count
 }
 
-// AllResolved reports whether every conflict block in the file has been resolved.
+// AllResolved reports whether every conflict block in the file has been resolved without marker issues.
 func (cf *ConflictFile) AllResolved() bool {
-	return cf.ResolvedCount() == len(cf.Blocks)
+	return !cf.HasIssues() && cf.ResolvedCount() == len(cf.Blocks)
 }
 
 // NextUnresolved searches circularly from `from` for the next unresolved block index, or -1 if none.
@@ -214,8 +322,11 @@ func (cf *ConflictFile) ResolveAll(choice ConflictChoice) {
 	}
 }
 
-// BuildResolvedContent reconstructs the resolved file text, returning an error if any block is unresolved.
+// BuildResolvedContent reconstructs the resolved file text, returning an error if any block is unresolved or malformed.
 func (cf *ConflictFile) BuildResolvedContent() (string, error) {
+	if cf.HasIssues() {
+		return "", ErrMalformedConflict
+	}
 	if !cf.AllResolved() {
 		return "", errUnresolvedConflicts
 	}

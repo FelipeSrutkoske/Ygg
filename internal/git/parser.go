@@ -274,9 +274,24 @@ func parseStashes(data []byte) []StashEntry {
 		if len(fields) < 3 {
 			continue
 		}
-		ref := strings.TrimSpace(fields[0])
-		msg := strings.TrimRight(fields[1], "\r\n")
-		relDate := strings.TrimSpace(fields[2])
+		var ref, hash, parentsStr, msg, relDate string
+		switch {
+		case len(fields) >= 5:
+			ref = strings.TrimSpace(fields[0])
+			hash = strings.TrimSpace(fields[1])
+			parentsStr = strings.TrimSpace(fields[2])
+			msg = strings.TrimRight(fields[3], "\r\n")
+			relDate = strings.TrimSpace(fields[4])
+		case len(fields) == 4:
+			ref = strings.TrimSpace(fields[0])
+			hash = strings.TrimSpace(fields[1])
+			msg = strings.TrimRight(fields[2], "\r\n")
+			relDate = strings.TrimSpace(fields[3])
+		default:
+			ref = strings.TrimSpace(fields[0])
+			msg = strings.TrimRight(fields[1], "\r\n")
+			relDate = strings.TrimSpace(fields[2])
+		}
 		idx := len(stashes)
 		if open := strings.Index(ref, "{"); open >= 0 {
 			if closeIdx := strings.Index(ref[open+1:], "}"); closeIdx >= 0 {
@@ -288,8 +303,10 @@ func parseStashes(data []byte) []StashEntry {
 		stashes = append(stashes, StashEntry{
 			Index:        idx,
 			Ref:          ref,
+			Hash:         hash,
 			Message:      msg,
 			RelativeDate: relDate,
+			parentHashes: strings.Fields(parentsStr),
 		})
 	}
 	return stashes

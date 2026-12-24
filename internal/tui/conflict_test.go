@@ -29,7 +29,7 @@ func TestConflictResolver_StepByStepAndAutoAdvance(t *testing.T) {
 		"",
 	}, "\n")
 
-	m.openConflictResolver("main.go", raw, false)
+	m.openConflictResolver("main.go", raw, "v1", false)
 	if m.modal != modalConflictResolver {
 		t.Fatalf("expected modalConflictResolver, got %v", m.modal)
 	}
@@ -81,20 +81,25 @@ func TestConflictResolver_StepByStepAndAutoAdvance(t *testing.T) {
 		t.Fatalf("expected AllResolved=true")
 	}
 
-	// Enter saves resolved file -> closes modal and returns save cmd
+	// Enter saves resolved file -> keeps modal open while saving, then closes on conflictSaveDoneMsg
 	updated, cmd = m.Update(keySpecial(tea.KeyEnter))
 	m = updated.(Model)
 	if cmd == nil {
 		t.Fatalf("expected non-nil saveResolvedConflictCmd on Enter when all resolved")
 	}
-	if m.modal != modalNone {
-		t.Fatalf("expected modalNone after confirming save, got %v", m.modal)
+	if !m.loading || m.modal != modalConflictResolver {
+		t.Fatalf("expected loading=true and modal open while save completes, got loading=%v modal=%v", m.loading, m.modal)
+	}
+	updated, reloadCmd := m.Update(conflictSaveDoneMsg{path: "main.go"})
+	m = updated.(Model)
+	if m.modal != modalNone || reloadCmd == nil {
+		t.Fatalf("expected modalNone and reloadCmd after save succeeds, got modal=%v reload=%v", m.modal, reloadCmd != nil)
 	}
 }
 
 func TestConflictResolver_FallbackNoMarkers(t *testing.T) {
 	m := setupLoadedTestModel()
-	m.openConflictResolver("img.png", "", true)
+	m.openConflictResolver("img.png", "", "v-bin", true)
 
 	rendered := ansiSeqRe.ReplaceAllString(m.renderConflictResolverModal(), "")
 	if !strings.Contains(rendered, "Manter nossa versao") || !strings.Contains(rendered, "Aceitar versao recebida") {
@@ -124,7 +129,7 @@ func TestConflictResolver_LayoutAlignmentAndResponsive(t *testing.T) {
 		m := setupLoadedTestModel()
 		updated, _ := m.Update(tea.WindowSizeMsg{Width: sz.w, Height: sz.h})
 		m = updated.(Model)
-		m.openConflictResolver("main.go", raw, false)
+		m.openConflictResolver("main.go", raw, "v1", false)
 
 		modal := m.renderConflictResolverModal()
 		plain := ansiSeqRe.ReplaceAllString(modal, "")
@@ -166,6 +171,112 @@ func TestConflictPreview_CleanSummaryInRightPane(t *testing.T) {
 	for _, want := range []string{"1 conflito", "Sua versao", "Versao recebida", "ours code", "theirs code", "Enter"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("conflict preview missing %q:\n%s", want, out)
+		}
+	}
+}
+
+func TestConflictResolver_ExternalModificationBlocksSaveAndCompares(t *testing.T) {
+	m := setupLoadedTestModel()
+	raw := "top\n<<<<<<< HEAD\nours\n=======\ntheirs\n>>>>>>> feat\nbottom\n"
+	m.openConflictResolver("app.txt", raw, "ver-original", false)
+
+	// Resolve block and simulate external modification error on save.
+	updated, _ := m.Update(keyRune('1'))
+	m = updated.(Model)
+	updated, saveCmd := m.Update(keySpecial(tea.KeyEnter))
+	m = updated.(Model)
+	if saveCmd == nil {
+		t.Fatalf("expected saveCmd when resolved")
+	}
+	if m.modal != modalConflictResolver {
+		t.Fatalf("expected modalConflictResolver to stay open until save completes")
+	}
+
+	updated, _ = m.Update(conflictSaveDoneMsg{
+		path: "app.txt",
+		err: &git.ConflictFileChangedError{
+			Path:        "app.txt",
+			DiskContent: "top\nedited externally\nbottom\n",
+		},
+	})
+	m = updated.(Model)
+	if m.modal != modalConflictResolver || !m.conflict.externallyModified {
+		t.Fatalf("expected modal open with externallyModified=true")
+	}
+
+	// Saving again must be blocked.
+	updated, blockedCmd := m.Update(keySpecial(tea.KeyEnter))
+	m = updated.(Model)
+	if blockedCmd != nil {
+		t.Fatalf("expected nil cmd when trying to save externally modified conflict")
+	}
+
+	// Pressing 'c' shows comparison between loaded and disk contents.
+	updated, _ = m.Update(keyRune('c'))
+	m = updated.(Model)
+	view := ansiSeqRe.ReplaceAllString(m.renderConflictResolverModal(), "")
+	if !strings.Contains(view, "edited externally") || !strings.Contains(view, "Comparacao") {
+		t.Fatalf("expected external diff comparison in modal:\n%s", view)
+	}
+
+	// Pressing 'r' triggers reload command.
+	updated, reloadCmd := m.Update(keyRune('r'))
+	_ = updated.(Model)
+	if reloadCmd == nil {
+		t.Fatalf("expected non-nil reload cmd on 'r'")
+	}
+}
+
+func TestConflictResolver_IncompleteBlockDisablesGuidedSave(t *testing.T) {
+	cases := []struct {
+		name string
+		raw  string
+	}{
+		{
+			name: "diff2 valid plus truncated",
+			raw:  "<<<<<<< HEAD\na\n=======\nb\n>>>>>>> feat\nmid\n<<<<<<< HEAD\nx\n=======\ny\n",
+		},
+		{
+			name: "diff3 valid plus truncated",
+			raw:  "<<<<<<< HEAD\na\n||||||| base\n0\n=======\nb\n>>>>>>> feat\nmid\n<<<<<<< HEAD\nx\n||||||| base\n1\n=======\ny\n",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			m := setupLoadedTestModel()
+			m.openConflictResolver("broken.txt", tc.raw, "v1", false)
+
+			// Resolve the single complete block.
+			updated, _ := m.Update(keyRune('1'))
+			m = updated.(Model)
+
+			modal := ansiSeqRe.ReplaceAllString(m.renderConflictResolverModal(), "")
+			if strings.Contains(modal, "Enter para salvar") {
+				t.Fatalf("modal must not advertise Enter para salvar when incomplete block exists:\n%s", modal)
+			}
+			if !strings.Contains(modal, "incompleto") {
+				t.Fatalf("modal should warn about incomplete block:\n%s", modal)
+			}
+
+			updated, cmd := m.Update(keySpecial(tea.KeyEnter))
+			m = updated.(Model)
+			if cmd != nil {
+				t.Fatalf("expected nil cmd on Enter with incomplete conflict block")
+			}
+			if m.modal != modalConflictResolver {
+				t.Fatalf("expected modal to remain open")
+			}
+		})
+	}
+
+	// Only truncated block (0 complete blocks): fallback checkout --ours/--theirs must also be disabled.
+	m := setupLoadedTestModel()
+	m.openConflictResolver("only_broken.txt", "<<<<<<< HEAD\na\n=======\nb\n", "v1", false)
+	for _, k := range []rune{'1', '2'} {
+		_, cmd := m.Update(keyRune(k))
+		if cmd != nil {
+			t.Fatalf("expected fallback key %q blocked for malformed conflict file", string(k))
 		}
 	}
 }

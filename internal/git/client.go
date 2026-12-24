@@ -3,6 +3,8 @@ package git
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
@@ -13,6 +15,45 @@ import (
 	"sync"
 	"time"
 )
+
+var (
+	// ErrStashChanged indicates the stash list changed since the user selected an entry.
+	ErrStashChanged = errors.New("a lista de stashes mudou; selecione a entrada novamente")
+	// ErrConflictFileChanged indicates a conflicted file was modified externally since it was loaded.
+	ErrConflictFileChanged = errors.New("o arquivo foi alterado externamente; nenhuma gravacao ou preparacao foi feita")
+	// ErrStagedOnlyDiscard indicates discard was requested on a tracked file with only staged changes.
+	ErrStagedOnlyDiscard = errors.New("arquivo possui apenas alteracoes preparadas (staged); remova do indice antes de descartar a copia de trabalho")
+)
+
+// ConflictFileChangedError carries the current disk contents when a conflict save is aborted.
+type ConflictFileChangedError struct {
+	Path        string
+	DiskContent string
+	IsBinary    bool
+}
+
+func (e *ConflictFileChangedError) Error() string {
+	return fmt.Sprintf("%s (%s)", ErrConflictFileChanged.Error(), e.Path)
+}
+
+func (e *ConflictFileChangedError) Unwrap() error {
+	return ErrConflictFileChanged
+}
+
+// RemoteBranchConflictError indicates a local branch already shares a remote branch's short name
+// but tracks a different upstream (or no upstream).
+type RemoteBranchConflictError struct {
+	RemoteRef     string
+	LocalName     string
+	LocalUpstream string
+}
+
+func (e *RemoteBranchConflictError) Error() string {
+	if e.LocalUpstream == "" {
+		return fmt.Sprintf("a branch local '%s' ja existe sem upstream configurado (selecionada: '%s')", e.LocalName, e.RemoteRef)
+	}
+	return fmt.Sprintf("a branch local '%s' ja existe acompanhando '%s' (selecionada: '%s')", e.LocalName, e.LocalUpstream, e.RemoteRef)
+}
 
 const (
 	defaultLocalTimeout   = 15 * time.Second
@@ -231,7 +272,7 @@ func (c *Client) DiffCommitFileWithContext(ctx context.Context, hash, path strin
 		args = append(args, "-U999999")
 	}
 	args = append(args, hash, "--", path)
-	stdout, _, err := c.runGit(ctx, rootDir, defaultLocalTimeout, args...)
+	stdout, _, err := c.runGitLiteral(ctx, rootDir, defaultLocalTimeout, args...)
 	if err != nil {
 		return "", err
 	}
@@ -298,7 +339,7 @@ func (c *Client) DiffFileWithContext(ctx context.Context, file FileStatus, fullF
 		default:
 			args = []string{"diff", "-U999999", "--", file.Path}
 		}
-		stdout, _, err := c.runGit(ctx, rootDir, defaultLocalTimeout, args...)
+		stdout, _, err := c.runGitLiteral(ctx, rootDir, defaultLocalTimeout, args...)
 		if err != nil {
 			return "", err
 		}
@@ -306,11 +347,11 @@ func (c *Client) DiffFileWithContext(ctx context.Context, file FileStatus, fullF
 	}
 
 	if file.IsStaged && file.IsUnstaged {
-		stagedOut, _, err := c.runGit(ctx, rootDir, defaultLocalTimeout, "diff", "--cached", "--", file.Path)
+		stagedOut, _, err := c.runGitLiteral(ctx, rootDir, defaultLocalTimeout, "diff", "--cached", "--", file.Path)
 		if err != nil {
 			return "", err
 		}
-		unstagedOut, _, err := c.runGit(ctx, rootDir, defaultLocalTimeout, "diff", "--", file.Path)
+		unstagedOut, _, err := c.runGitLiteral(ctx, rootDir, defaultLocalTimeout, "diff", "--", file.Path)
 		if err != nil {
 			return "", err
 		}
@@ -330,14 +371,14 @@ func (c *Client) DiffFileWithContext(ctx context.Context, file FileStatus, fullF
 	}
 
 	if file.IsStaged {
-		stdout, _, err := c.runGit(ctx, rootDir, defaultLocalTimeout, "diff", "--cached", "--", file.Path)
+		stdout, _, err := c.runGitLiteral(ctx, rootDir, defaultLocalTimeout, "diff", "--cached", "--", file.Path)
 		if err != nil {
 			return "", err
 		}
 		return string(stdout), nil
 	}
 
-	stdout, _, err := c.runGit(ctx, rootDir, defaultLocalTimeout, "diff", "--", file.Path)
+	stdout, _, err := c.runGitLiteral(ctx, rootDir, defaultLocalTimeout, "diff", "--", file.Path)
 	if err != nil {
 		return "", err
 	}
@@ -391,6 +432,44 @@ func (c *Client) diffUntracked(ctx context.Context, rootDir, relPath string) (st
 	return truncateOutput(stdout.String(), maxPreviewBytes), nil
 }
 
+// CheckBranchSwitch verifies whether switching to name would collide with a local branch
+// tracking a different upstream (or no upstream).
+func (c *Client) CheckBranchSwitch(ctx context.Context, name string) error {
+	if strings.TrimSpace(name) == "" {
+		return errors.New("branch name cannot be empty")
+	}
+	rootDir, err := c.requireRoot(ctx)
+	if err != nil {
+		return err
+	}
+	_, _, _, err = c.resolveBranchSwitchTarget(ctx, rootDir, name)
+	return err
+}
+
+func (c *Client) resolveBranchSwitchTarget(ctx context.Context, rootDir, name string) (localName string, trackRemote bool, remoteRef string, err error) {
+	if !c.refExists(ctx, rootDir, "refs/heads/"+name) && c.refExists(ctx, rootDir, "refs/remotes/"+name) {
+		if _, candidate, ok := strings.Cut(name, "/"); ok && candidate != "" {
+			if c.refExists(ctx, rootDir, "refs/heads/"+candidate) {
+				upstreamOut, _, uErr := c.runGit(ctx, rootDir, defaultLocalTimeout, "for-each-ref", "--format=%(upstream:short)", "refs/heads/"+candidate)
+				if uErr != nil {
+					return "", false, "", uErr
+				}
+				upstream := strings.TrimSpace(string(upstreamOut))
+				if upstream != name {
+					return "", false, "", &RemoteBranchConflictError{
+						RemoteRef:     name,
+						LocalName:     candidate,
+						LocalUpstream: upstream,
+					}
+				}
+				return candidate, false, "", nil
+			}
+			return candidate, true, name, nil
+		}
+	}
+	return name, false, "", nil
+}
+
 func (c *Client) SwitchBranch(ctx context.Context, name string) error {
 	if strings.TrimSpace(name) == "" {
 		return errors.New("branch name cannot be empty")
@@ -399,20 +478,36 @@ func (c *Client) SwitchBranch(ctx context.Context, name string) error {
 	if err != nil {
 		return err
 	}
-	if !c.refExists(ctx, rootDir, "refs/heads/"+name) && c.refExists(ctx, rootDir, "refs/remotes/"+name) {
-		if _, localName, ok := strings.Cut(name, "/"); ok && localName != "" {
-			if c.refExists(ctx, rootDir, "refs/heads/"+localName) {
-				c.setLastCommand("switch", localName)
-				_, _, err = c.runGit(ctx, rootDir, defaultLocalTimeout, "switch", localName)
-				return err
-			}
-			c.setLastCommand("switch", "-c", localName, "--track", name)
-			_, _, err = c.runGit(ctx, rootDir, defaultLocalTimeout, "switch", "-c", localName, "--track", name)
-			return err
-		}
+	target, trackRemote, remoteRef, err := c.resolveBranchSwitchTarget(ctx, rootDir, name)
+	if err != nil {
+		return err
 	}
-	c.setLastCommand("switch", name)
-	_, _, err = c.runGit(ctx, rootDir, defaultLocalTimeout, "switch", name)
+	if trackRemote {
+		c.setLastCommand("switch", "-c", target, "--track", remoteRef)
+		_, _, err = c.runGit(ctx, rootDir, defaultLocalTimeout, "switch", "-c", target, "--track", remoteRef)
+		return err
+	}
+	c.setLastCommand("switch", target)
+	_, _, err = c.runGit(ctx, rootDir, defaultLocalTimeout, "switch", target)
+	return err
+}
+
+// CreateTrackingBranch creates a new local branch tracking the given remote ref and switches to it.
+func (c *Client) CreateTrackingBranch(ctx context.Context, localName, remoteRef string) error {
+	localName = strings.TrimSpace(localName)
+	remoteRef = strings.TrimSpace(remoteRef)
+	if localName == "" || remoteRef == "" {
+		return errors.New("branch names cannot be empty")
+	}
+	rootDir, err := c.requireRoot(ctx)
+	if err != nil {
+		return err
+	}
+	if !c.refExists(ctx, rootDir, "refs/remotes/"+remoteRef) {
+		return fmt.Errorf("remote branch '%s' not found", remoteRef)
+	}
+	c.setLastCommand("switch", "-c", localName, "--track", remoteRef)
+	_, _, err = c.runGit(ctx, rootDir, defaultLocalTimeout, "switch", "-c", localName, "--track", remoteRef)
 	return err
 }
 
@@ -543,8 +638,8 @@ func (c *Client) StageFile(ctx context.Context, path string) error {
 	if err != nil {
 		return err
 	}
-	c.setLastCommand("add", "--", path)
-	_, _, err = c.runGit(ctx, rootDir, defaultLocalTimeout, "add", "--", path)
+	c.setLastCommand("--literal-pathspecs", "add", "--", path)
+	_, _, err = c.runGitLiteral(ctx, rootDir, defaultLocalTimeout, "add", "--", path)
 	return err
 }
 
@@ -574,7 +669,24 @@ func (c *Client) UnstageAll(ctx context.Context) error {
 }
 
 func (c *Client) UnstageFile(ctx context.Context, path string) error {
-	if strings.TrimSpace(path) == "" {
+	return c.UnstageFiles(ctx, path)
+}
+
+// UnstageFiles removes one or more literal file paths from the index in a single Git operation.
+func (c *Client) UnstageFiles(ctx context.Context, paths ...string) error {
+	clean := make([]string, 0, len(paths))
+	seen := make(map[string]struct{}, len(paths))
+	for _, p := range paths {
+		if strings.TrimSpace(p) == "" {
+			continue
+		}
+		if _, ok := seen[p]; ok {
+			continue
+		}
+		seen[p] = struct{}{}
+		clean = append(clean, p)
+	}
+	if len(clean) == 0 {
 		return errors.New("file path cannot be empty")
 	}
 	rootDir, err := c.requireRoot(ctx)
@@ -582,19 +694,32 @@ func (c *Client) UnstageFile(ctx context.Context, path string) error {
 		return err
 	}
 
+	var args []string
 	if c.hasHead(ctx, rootDir) {
-		c.setLastCommand("reset", "HEAD", "--", path)
-		_, _, err = c.runGit(ctx, rootDir, defaultLocalTimeout, "reset", "HEAD", "--", path)
-		return err
+		args = append([]string{"reset", "HEAD", "--"}, clean...)
+	} else {
+		args = append([]string{"rm", "--cached", "--"}, clean...)
 	}
-	c.setLastCommand("rm", "--cached", "--", path)
-	_, _, err = c.runGit(ctx, rootDir, defaultLocalTimeout, "rm", "--cached", "--", path)
+	c.setLastCommand(append([]string{"--literal-pathspecs"}, args...)...)
+	_, _, err = c.runGitLiteral(ctx, rootDir, defaultLocalTimeout, args...)
 	return err
+}
+
+// UnstageFileStatus unstages a status entry; for renames it unstages both OldPath and Path
+// in a single operation, while for copies it only unstages Path so the source stays intact.
+func (c *Client) UnstageFileStatus(ctx context.Context, file FileStatus) error {
+	if file.IndexStatus == 'R' && strings.TrimSpace(file.OldPath) != "" && file.OldPath != file.Path {
+		return c.UnstageFiles(ctx, file.OldPath, file.Path)
+	}
+	return c.UnstageFiles(ctx, file.Path)
 }
 
 func (c *Client) DiscardFile(ctx context.Context, file FileStatus) error {
 	if strings.TrimSpace(file.Path) == "" {
 		return errors.New("file path cannot be empty")
+	}
+	if file.IsStagedOnlyTracked() {
+		return ErrStagedOnlyDiscard
 	}
 	rootDir, err := c.requireRoot(ctx)
 	if err != nil {
@@ -621,8 +746,8 @@ func (c *Client) DiscardFile(ctx context.Context, file FileStatus) error {
 		return os.RemoveAll(absPath)
 	}
 
-	c.setLastCommand("checkout", "--", file.Path)
-	_, _, err = c.runGit(ctx, rootDir, defaultLocalTimeout, "checkout", "--", file.Path)
+	c.setLastCommand("--literal-pathspecs", "checkout", "--", file.Path)
+	_, _, err = c.runGitLiteral(ctx, rootDir, defaultLocalTimeout, "checkout", "--", file.Path)
 	return err
 }
 
@@ -663,20 +788,37 @@ func (c *Client) StashPop(ctx context.Context) error {
 	return err
 }
 
-// ListStashes returns all saved stashes in the repository.
+// ListStashes returns all saved stashes in the repository with object hashes and untracked counts.
 func (c *Client) ListStashes(ctx context.Context) ([]StashEntry, error) {
 	rootDir, err := c.requireRoot(ctx)
 	if err != nil {
 		return nil, err
 	}
-	stdout, _, err := c.runGit(ctx, rootDir, defaultLocalTimeout, "stash", "list", "-z", "--format=%gd%x1f%gs%x1f%cr")
+	stdout, _, err := c.runGit(ctx, rootDir, defaultLocalTimeout, "stash", "list", "-z", "--format=%gd%x1f%H%x1f%P%x1f%gs%x1f%cr")
 	if err != nil {
 		return nil, err
 	}
-	return parseStashes(stdout), nil
+	stashes := parseStashes(stdout)
+	for i := range stashes {
+		if len(stashes[i].parentHashes) >= 3 {
+			treeOut, _, treeErr := c.runGit(ctx, rootDir, defaultLocalTimeout, "ls-tree", "-r", "--name-only", "-z", stashes[i].parentHashes[2])
+			if treeErr == nil {
+				count := 0
+				for _, part := range bytes.Split(treeOut, []byte{0}) {
+					if len(part) > 0 {
+						count++
+					}
+				}
+				stashes[i].UntrackedCount = count
+				stashes[i].HasUntracked = count > 0
+			}
+		}
+		stashes[i].parentHashes = nil
+	}
+	return stashes, nil
 }
 
-// ShowStash returns the stat and patch diff of the specified stash ref.
+// ShowStash returns the stat and patch diff of the specified stash ref, including untracked files.
 func (c *Client) ShowStash(ctx context.Context, ref string) (string, error) {
 	ref = strings.TrimSpace(ref)
 	if ref == "" {
@@ -686,11 +828,31 @@ func (c *Client) ShowStash(ctx context.Context, ref string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	stdout, _, err := c.runGit(ctx, rootDir, defaultLocalTimeout, "stash", "show", "--stat", "--patch", ref)
+	stdout, _, err := c.runGit(ctx, rootDir, defaultLocalTimeout, "stash", "show", "--include-untracked", "--stat", "--patch", ref)
 	if err != nil {
 		return "", err
 	}
 	return truncateOutput(string(stdout), maxPreviewBytes), nil
+}
+
+func (c *Client) verifyStashEntry(ctx context.Context, rootDir string, entry StashEntry) error {
+	ref := strings.TrimSpace(entry.Ref)
+	if ref == "" {
+		return errors.New("stash ref cannot be empty")
+	}
+	expectedHash := strings.TrimSpace(entry.Hash)
+	if expectedHash == "" {
+		return ErrStashChanged
+	}
+	out, _, err := c.runGit(ctx, rootDir, defaultLocalTimeout, "rev-parse", "--verify", "--quiet", ref)
+	if err != nil {
+		return ErrStashChanged
+	}
+	currentHash := strings.TrimSpace(string(out))
+	if currentHash == "" || currentHash != expectedHash {
+		return ErrStashChanged
+	}
+	return nil
 }
 
 // StashApply applies a stash entry without removing it from the stash list.
@@ -703,6 +865,21 @@ func (c *Client) StashApply(ctx context.Context, ref string) error {
 	if err != nil {
 		return err
 	}
+	c.setLastCommand("stash", "apply", ref)
+	_, _, err = c.runGit(ctx, rootDir, defaultLocalTimeout, "stash", "apply", ref)
+	return err
+}
+
+// StashApplyEntry verifies entry.Ref still points to entry.Hash before applying it.
+func (c *Client) StashApplyEntry(ctx context.Context, entry StashEntry) error {
+	rootDir, err := c.requireRoot(ctx)
+	if err != nil {
+		return err
+	}
+	if err := c.verifyStashEntry(ctx, rootDir, entry); err != nil {
+		return err
+	}
+	ref := strings.TrimSpace(entry.Ref)
 	c.setLastCommand("stash", "apply", ref)
 	_, _, err = c.runGit(ctx, rootDir, defaultLocalTimeout, "stash", "apply", ref)
 	return err
@@ -723,6 +900,21 @@ func (c *Client) StashPopRef(ctx context.Context, ref string) error {
 	return err
 }
 
+// StashPopEntry verifies entry.Ref still points to entry.Hash before popping it.
+func (c *Client) StashPopEntry(ctx context.Context, entry StashEntry) error {
+	rootDir, err := c.requireRoot(ctx)
+	if err != nil {
+		return err
+	}
+	if err := c.verifyStashEntry(ctx, rootDir, entry); err != nil {
+		return err
+	}
+	ref := strings.TrimSpace(entry.Ref)
+	c.setLastCommand("stash", "pop", ref)
+	_, _, err = c.runGit(ctx, rootDir, defaultLocalTimeout, "stash", "pop", ref)
+	return err
+}
+
 // StashDrop drops the specified stash entry.
 func (c *Client) StashDrop(ctx context.Context, ref string) error {
 	ref = strings.TrimSpace(ref)
@@ -733,6 +925,21 @@ func (c *Client) StashDrop(ctx context.Context, ref string) error {
 	if err != nil {
 		return err
 	}
+	c.setLastCommand("stash", "drop", ref)
+	_, _, err = c.runGit(ctx, rootDir, defaultLocalTimeout, "stash", "drop", ref)
+	return err
+}
+
+// StashDropEntry verifies entry.Ref still points to entry.Hash immediately before dropping it.
+func (c *Client) StashDropEntry(ctx context.Context, entry StashEntry) error {
+	rootDir, err := c.requireRoot(ctx)
+	if err != nil {
+		return err
+	}
+	if err := c.verifyStashEntry(ctx, rootDir, entry); err != nil {
+		return err
+	}
+	ref := strings.TrimSpace(entry.Ref)
 	c.setLastCommand("stash", "drop", ref)
 	_, _, err = c.runGit(ctx, rootDir, defaultLocalTimeout, "stash", "drop", ref)
 	return err
@@ -844,49 +1051,114 @@ func (c *Client) ResolveConflict(ctx context.Context, path string, side Conflict
 		return fmt.Errorf("invalid conflict side: %d", side)
 	}
 
-	c.setLastCommand("checkout", sideFlag, "--", path)
-	if _, _, err := c.runGit(ctx, rootDir, defaultLocalTimeout, "checkout", sideFlag, "--", path); err != nil {
+	c.setLastCommand("--literal-pathspecs", "checkout", sideFlag, "--", path)
+	if _, _, err := c.runGitLiteral(ctx, rootDir, defaultLocalTimeout, "checkout", sideFlag, "--", path); err != nil {
 		return err
 	}
-	_, _, err = c.runGit(ctx, rootDir, defaultLocalTimeout, "add", "--", path)
+	_, _, err = c.runGitLiteral(ctx, rootDir, defaultLocalTimeout, "add", "--", path)
 	return err
+}
+
+func contentVersion(data []byte) string {
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:])
+}
+
+// ReadConflictSnapshot reads a conflicted file along with its content version hash.
+func (c *Client) ReadConflictSnapshot(ctx context.Context, path string) (ConflictSnapshot, error) {
+	if strings.TrimSpace(path) == "" {
+		return ConflictSnapshot{}, errors.New("file path cannot be empty")
+	}
+	rootDir, err := c.requireRoot(ctx)
+	if err != nil {
+		return ConflictSnapshot{}, err
+	}
+	absPath, err := safeJoin(rootDir, path)
+	if err != nil {
+		return ConflictSnapshot{}, err
+	}
+	info, err := os.Stat(absPath)
+	if err != nil {
+		return ConflictSnapshot{}, err
+	}
+	if info.Size() > maxConflictFileBytes {
+		return ConflictSnapshot{}, errors.New("arquivo muito grande para o resolvedor interno (>1MB); pressione 'e' para abrir no $EDITOR")
+	}
+	data, err := os.ReadFile(absPath)
+	if err != nil {
+		return ConflictSnapshot{}, err
+	}
+	snap := ConflictSnapshot{
+		Path:    path,
+		Version: contentVersion(data),
+	}
+	if bytes.IndexByte(data, 0) >= 0 {
+		snap.IsBinary = true
+		return snap, nil
+	}
+	snap.Content = string(data)
+	return snap, nil
 }
 
 // ReadConflictFile reads a conflicted file from the repository for interactive resolution.
 func (c *Client) ReadConflictFile(ctx context.Context, path string) (string, bool, error) {
-	if strings.TrimSpace(path) == "" {
-		return "", false, errors.New("file path cannot be empty")
-	}
-	rootDir, err := c.requireRoot(ctx)
+	snap, err := c.ReadConflictSnapshot(ctx, path)
 	if err != nil {
 		return "", false, err
 	}
-	absPath, err := safeJoin(rootDir, path)
-	if err != nil {
-		return "", false, err
-	}
-	info, err := os.Stat(absPath)
-	if err != nil {
-		return "", false, err
-	}
-	if info.Size() > maxConflictFileBytes {
-		return "", false, errors.New("arquivo muito grande para o resolvedor interno (>1MB); pressione 'e' para abrir no $EDITOR")
-	}
-	data, err := os.ReadFile(absPath)
-	if err != nil {
-		return "", false, err
-	}
-	if bytes.IndexByte(data, 0) >= 0 {
-		return "", true, nil
-	}
-	return string(data), false, nil
+	return snap.Content, snap.IsBinary, nil
 }
 
-// SaveResolvedConflict writes resolved content to disk preserving file mode and stages the file.
-func (c *Client) SaveResolvedConflict(ctx context.Context, path, content string) error {
+func writeFileAtomic(absPath string, data []byte, perm os.FileMode, verify func() error) error {
+	dir := filepath.Dir(absPath)
+	tmp, err := os.CreateTemp(dir, ".ygg-conflict-*")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Chmod(perm); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if verify != nil {
+		if err := verify(); err != nil {
+			return err
+		}
+	}
+	if err := os.Rename(tmpPath, absPath); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
+}
+
+// SaveResolvedConflict verifies expectedVersion still matches disk, atomically writes resolved content
+// preserving file mode, and stages the file using a literal pathspec.
+func (c *Client) SaveResolvedConflict(ctx context.Context, path, expectedVersion, content string) error {
 	if strings.TrimSpace(path) == "" {
 		return errors.New("file path cannot be empty")
 	}
+	if strings.TrimSpace(expectedVersion) == "" {
+		return ErrConflictFileChanged
+	}
 	rootDir, err := c.requireRoot(ctx)
 	if err != nil {
 		return err
@@ -895,15 +1167,40 @@ func (c *Client) SaveResolvedConflict(ctx context.Context, path, content string)
 	if err != nil {
 		return err
 	}
-	perm := os.FileMode(0o644)
-	if info, statErr := os.Stat(absPath); statErr == nil {
-		perm = info.Mode().Perm()
-	}
-	if err := os.WriteFile(absPath, []byte(content), perm); err != nil {
+	info, err := os.Stat(absPath)
+	if err != nil {
 		return err
 	}
-	c.setLastCommand("add", "--", path)
-	_, _, err = c.runGit(ctx, rootDir, defaultLocalTimeout, "add", "--", path)
+	perm := info.Mode().Perm()
+
+	verifyUnchanged := func() error {
+		curData, readErr := os.ReadFile(absPath)
+		if readErr != nil {
+			return readErr
+		}
+		if contentVersion(curData) != expectedVersion {
+			isBin := bytes.IndexByte(curData, 0) >= 0
+			diskContent := ""
+			if !isBin {
+				diskContent = string(curData)
+			}
+			return &ConflictFileChangedError{
+				Path:        path,
+				DiskContent: diskContent,
+				IsBinary:    isBin,
+			}
+		}
+		return nil
+	}
+
+	if err := verifyUnchanged(); err != nil {
+		return err
+	}
+	if err := writeFileAtomic(absPath, []byte(content), perm, verifyUnchanged); err != nil {
+		return err
+	}
+	c.setLastCommand("--literal-pathspecs", "add", "--", path)
+	_, _, err = c.runGitLiteral(ctx, rootDir, defaultLocalTimeout, "add", "--", path)
 	return err
 }
 
@@ -1080,19 +1377,30 @@ func (c *Client) detectActiveOp(ctx context.Context, rootDir string) ActiveOpKin
 }
 
 func (c *Client) runGit(ctx context.Context, dir string, timeout time.Duration, args ...string) ([]byte, []byte, error) {
-	return c.runGitStdin(ctx, dir, timeout, "", args...)
+	return c.runGitInternal(ctx, dir, timeout, "", nil, false, args...)
+}
+
+func (c *Client) runGitLiteral(ctx context.Context, dir string, timeout time.Duration, args ...string) ([]byte, []byte, error) {
+	return c.runGitInternal(ctx, dir, timeout, "", nil, true, args...)
 }
 
 func (c *Client) runGitStdin(ctx context.Context, dir string, timeout time.Duration, stdin string, args ...string) ([]byte, []byte, error) {
-	return c.runGitWithExtraEnv(ctx, dir, timeout, stdin, nil, args...)
+	return c.runGitInternal(ctx, dir, timeout, stdin, nil, false, args...)
 }
 
 func (c *Client) runGitWithExtraEnv(ctx context.Context, dir string, timeout time.Duration, stdin string, extraEnv []string, args ...string) ([]byte, []byte, error) {
+	return c.runGitInternal(ctx, dir, timeout, stdin, extraEnv, false, args...)
+}
+
+func (c *Client) runGitInternal(ctx context.Context, dir string, timeout time.Duration, stdin string, extraEnv []string, literalPathspecs bool, args ...string) ([]byte, []byte, error) {
 	tctx, cancel := withTimeout(ctx, timeout)
 	defer cancel()
 
-	fullArgs := make([]string, 0, len(args)+2)
+	fullArgs := make([]string, 0, len(args)+3)
 	fullArgs = append(fullArgs, "-C", dir)
+	if literalPathspecs {
+		fullArgs = append(fullArgs, "--literal-pathspecs")
+	}
 	fullArgs = append(fullArgs, args...)
 
 	cmd := exec.CommandContext(tctx, "git", fullArgs...)
@@ -1192,12 +1500,51 @@ func truncateOutput(s string, maxBytes int) string {
 	return s[:maxBytes] + "\n... (truncated)\n"
 }
 
-// AddToGitignore appends relPath to the repository's .gitignore if not already present.
-// Returns true when a new entry was written, or false if it was already listed.
+func formatGitignoreEntry(relPath string) (string, error) {
+	if relPath == "" || strings.TrimSpace(relPath) == "" {
+		return "", errors.New("empty path for .gitignore")
+	}
+	if strings.ContainsAny(relPath, "\r\n") {
+		return "", errors.New("invalid newline in path for .gitignore")
+	}
+	slashPath := filepath.ToSlash(relPath)
+	slashPath = strings.TrimPrefix(slashPath, "./")
+	slashPath = strings.TrimPrefix(slashPath, "/")
+	if slashPath == "" || slashPath == "." || slashPath == ".." || strings.HasPrefix(slashPath, "../") || strings.Contains(slashPath, "/../") || strings.HasSuffix(slashPath, "/..") {
+		return "", fmt.Errorf("invalid relative path for .gitignore: %q", relPath)
+	}
+
+	var b strings.Builder
+	b.Grow(len(slashPath) + 4)
+	b.WriteByte('/')
+	for i := 0; i < len(slashPath); i++ {
+		ch := slashPath[i]
+		switch ch {
+		case '\\', '*', '?', '[', ']':
+			b.WriteByte('\\')
+			b.WriteByte(ch)
+		default:
+			b.WriteByte(ch)
+		}
+	}
+	escaped := b.String()
+	// Escape trailing spaces so Git does not strip them as insignificant whitespace.
+	trailingSpaces := 0
+	for i := len(escaped) - 1; i >= 0 && escaped[i] == ' '; i-- {
+		trailingSpaces++
+	}
+	if trailingSpaces > 0 {
+		escaped = escaped[:len(escaped)-trailingSpaces] + strings.Repeat(`\ `, trailingSpaces)
+	}
+	return escaped, nil
+}
+
+// AddToGitignore appends a root-anchored literal rule for relPath to the repository's .gitignore
+// if not already present. Returns true when a new entry was written, or false if it was already listed.
 func (c *Client) AddToGitignore(ctx context.Context, relPath string) (bool, error) {
-	entry := filepath.ToSlash(strings.TrimSpace(relPath))
-	if entry == "" {
-		return false, errors.New("empty path for .gitignore")
+	entry, err := formatGitignoreEntry(relPath)
+	if err != nil {
+		return false, err
 	}
 
 	rootDir, isRepo, err := c.resolveRoot(ctx)
@@ -1219,7 +1566,7 @@ func (c *Client) AddToGitignore(ctx context.Context, relPath string) (bool, erro
 
 	content := string(data)
 	for _, line := range strings.Split(content, "\n") {
-		if strings.TrimSpace(strings.TrimSuffix(line, "\r")) == entry {
+		if strings.TrimSuffix(line, "\r") == entry {
 			return false, nil
 		}
 	}

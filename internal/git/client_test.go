@@ -2,6 +2,7 @@ package git
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -492,7 +493,7 @@ func TestPush_WithAndWithoutUpstream_AndLastCommand(t *testing.T) {
 	if err := client.StageFile(ctx, "a.txt"); err != nil {
 		t.Fatalf("StageFile: %v", err)
 	}
-	if got := client.LastCommand(); got != "git add -- a.txt" {
+	if got := client.LastCommand(); got != "git --literal-pathspecs add -- a.txt" {
 		t.Errorf("LastCommand after stage = %q", got)
 	}
 	if err := client.Commit(ctx, "second commit"); err != nil {
@@ -1015,11 +1016,11 @@ func TestSaveResolvedConflict_WritesAndStages(t *testing.T) {
 		t.Fatalf("expected conflict, got res=%+v err=%v", res, err)
 	}
 
-	raw, isBin, err := client.ReadConflictFile(ctx, "app.txt")
-	if err != nil || isBin {
-		t.Fatalf("ReadConflictFile: isBin=%v err=%v", isBin, err)
+	snap, err := client.ReadConflictSnapshot(ctx, "app.txt")
+	if err != nil || snap.IsBinary {
+		t.Fatalf("ReadConflictSnapshot: isBin=%v err=%v", snap.IsBinary, err)
 	}
-	cf := ParseConflictFile("app.txt", raw)
+	cf := ParseConflictFile("app.txt", snap.Content)
 	if len(cf.Blocks) != 1 {
 		t.Fatalf("got %d blocks, want 1", len(cf.Blocks))
 	}
@@ -1028,7 +1029,7 @@ func TestSaveResolvedConflict_WritesAndStages(t *testing.T) {
 	if err != nil {
 		t.Fatalf("BuildResolvedContent: %v", err)
 	}
-	if err := client.SaveResolvedConflict(ctx, "app.txt", resolved); err != nil {
+	if err := client.SaveResolvedConflict(ctx, "app.txt", snap.Version, resolved); err != nil {
 		t.Fatalf("SaveResolvedConflict: %v", err)
 	}
 
@@ -1076,11 +1077,538 @@ func TestAddToGitignore(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if string(data) != "*.tmp\nbuild/out.bin\n" {
+	if string(data) != "*.tmp\n/build/out.bin\n" {
 		t.Fatalf("unexpected .gitignore content: %q", string(data))
 	}
 
 	if _, err := client.AddToGitignore(ctx, "   "); err == nil {
 		t.Fatal("expected error for empty path")
+	}
+}
+
+func TestStashEntry_RejectsChangedStashList(t *testing.T) {
+	ctx := context.Background()
+	dir := initTestRepo(t)
+	writeTestFile(t, dir, "a.txt", "base\n")
+	runGitTest(t, dir, "add", ".")
+	runGitTest(t, dir, "commit", "-m", "init")
+
+	client := NewClient(dir)
+	writeTestFile(t, dir, "a.txt", "first stash\n")
+	if err := client.StashPush(ctx, "first"); err != nil {
+		t.Fatalf("StashPush first: %v", err)
+	}
+
+	stashes, err := client.ListStashes(ctx)
+	if err != nil || len(stashes) != 1 {
+		t.Fatalf("ListStashes: %+v err=%v", stashes, err)
+	}
+	selected := stashes[0]
+	if selected.Hash == "" {
+		t.Fatalf("expected non-empty Hash in StashEntry: %+v", selected)
+	}
+
+	// Simulate another tool pushing a new stash between selection and confirmation.
+	writeTestFile(t, dir, "a.txt", "external stash\n")
+	runGitTest(t, dir, "stash", "push", "-u", "-m", "external")
+
+	if err := client.StashDropEntry(ctx, selected); !errors.Is(err, ErrStashChanged) {
+		t.Fatalf("StashDropEntry expected ErrStashChanged, got %v", err)
+	}
+	if err := client.StashApplyEntry(ctx, selected); !errors.Is(err, ErrStashChanged) {
+		t.Fatalf("StashApplyEntry expected ErrStashChanged, got %v", err)
+	}
+	if err := client.StashPopEntry(ctx, selected); !errors.Is(err, ErrStashChanged) {
+		t.Fatalf("StashPopEntry expected ErrStashChanged, got %v", err)
+	}
+
+	after, err := client.ListStashes(ctx)
+	if err != nil || len(after) != 2 {
+		t.Fatalf("expected both stashes intact, got %+v err=%v", after, err)
+	}
+	if after[1].Hash != selected.Hash || !strings.Contains(after[0].Message, "external") {
+		t.Fatalf("unexpected stashes after rejected drop: %+v", after)
+	}
+}
+
+func TestShowStash_IncludesUntrackedAndListStashesFlags(t *testing.T) {
+	ctx := context.Background()
+	dir := initTestRepo(t)
+	writeTestFile(t, dir, "tracked.txt", "base\n")
+	runGitTest(t, dir, "add", ".")
+	runGitTest(t, dir, "commit", "-m", "init")
+
+	client := NewClient(dir)
+
+	// Stash 1: only tracked modification (should NOT report untracked).
+	writeTestFile(t, dir, "tracked.txt", "changed\n")
+	if err := client.StashPush(ctx, "tracked only"); err != nil {
+		t.Fatalf("StashPush tracked: %v", err)
+	}
+
+	// Stash 2: only untracked new file.
+	writeTestFile(t, dir, "novo.txt", "conteudo novo\n")
+	if err := client.StashPush(ctx, "untracked only"); err != nil {
+		t.Fatalf("StashPush untracked: %v", err)
+	}
+
+	stashes, err := client.ListStashes(ctx)
+	if err != nil || len(stashes) != 2 {
+		t.Fatalf("ListStashes: %+v err=%v", stashes, err)
+	}
+	if !stashes[0].HasUntracked || stashes[0].UntrackedCount != 1 {
+		t.Fatalf("expected stash@{0} HasUntracked=true count=1, got %+v", stashes[0])
+	}
+	if stashes[1].HasUntracked || stashes[1].UntrackedCount != 0 {
+		t.Fatalf("expected stash@{1} HasUntracked=false count=0, got %+v", stashes[1])
+	}
+
+	preview, err := client.ShowStash(ctx, "stash@{0}")
+	if err != nil {
+		t.Fatalf("ShowStash: %v", err)
+	}
+	if !strings.Contains(preview, "novo.txt") || !strings.Contains(preview, "+conteudo novo") {
+		t.Fatalf("ShowStash missing untracked file name or content:\n%s", preview)
+	}
+}
+
+func TestSaveResolvedConflict_RejectsExternalEditAndDoesNotStage(t *testing.T) {
+	ctx := context.Background()
+	dir := initTestRepo(t)
+	writeTestFile(t, dir, "app.txt", "top\nbase\nbottom\n")
+	runGitTest(t, dir, "add", ".")
+	runGitTest(t, dir, "commit", "-m", "base")
+
+	client := NewClient(dir)
+	if err := client.CreateBranch(ctx, "feat"); err != nil {
+		t.Fatalf("CreateBranch: %v", err)
+	}
+	writeTestFile(t, dir, "app.txt", "top\nfeat\nbottom\n")
+	runGitTest(t, dir, "add", ".")
+	runGitTest(t, dir, "commit", "-m", "feat")
+
+	if err := client.SwitchBranch(ctx, "main"); err != nil {
+		t.Fatalf("SwitchBranch: %v", err)
+	}
+	writeTestFile(t, dir, "app.txt", "top\nmain\nbottom\n")
+	runGitTest(t, dir, "add", ".")
+	runGitTest(t, dir, "commit", "-m", "main")
+
+	res, err := client.MergeBranch(ctx, "feat")
+	if err != nil || !res.Conflicted {
+		t.Fatalf("expected conflict, got res=%+v err=%v", res, err)
+	}
+
+	snap, err := client.ReadConflictSnapshot(ctx, "app.txt")
+	if err != nil || snap.Version == "" {
+		t.Fatalf("ReadConflictSnapshot: snap=%+v err=%v", snap, err)
+	}
+
+	// External editor modifies file while resolver is open.
+	externalContent := "external editor work\n"
+	writeTestFile(t, dir, "app.txt", externalContent)
+
+	err = client.SaveResolvedConflict(ctx, "app.txt", snap.Version, "stale resolution\n")
+	var changedErr *ConflictFileChangedError
+	if !errors.As(err, &changedErr) || !errors.Is(err, ErrConflictFileChanged) {
+		t.Fatalf("expected ConflictFileChangedError, got %v", err)
+	}
+	if changedErr.DiskContent != externalContent {
+		t.Fatalf("expected DiskContent=%q, got %q", externalContent, changedErr.DiskContent)
+	}
+
+	disk, _ := os.ReadFile(filepath.Join(dir, "app.txt"))
+	if string(disk) != externalContent {
+		t.Fatalf("external edit was overwritten: got %q", string(disk))
+	}
+	statuses, err := client.ListStatus(ctx)
+	if err != nil || len(statuses) != 1 || !statuses[0].IsConflicted {
+		t.Fatalf("expected file to remain conflicted and unstaged, got %+v err=%v", statuses, err)
+	}
+
+	// Empty version must be rejected.
+	if err := client.SaveResolvedConflict(ctx, "app.txt", "", "x\n"); !errors.Is(err, ErrConflictFileChanged) {
+		t.Fatalf("expected ErrConflictFileChanged for empty version, got %v", err)
+	}
+
+	// Saving with matching version replaces atomically and preserves permissions.
+	absPath := filepath.Join(dir, "app.txt")
+	if err := os.Chmod(absPath, 0o755); err != nil {
+		t.Fatalf("chmod: %v", err)
+	}
+	snap2, err := client.ReadConflictSnapshot(ctx, "app.txt")
+	if err != nil {
+		t.Fatalf("ReadConflictSnapshot 2: %v", err)
+	}
+	if err := client.SaveResolvedConflict(ctx, "app.txt", snap2.Version, "clean resolved\n"); err != nil {
+		t.Fatalf("SaveResolvedConflict matching version: %v", err)
+	}
+	info, err := os.Stat(absPath)
+	if err != nil {
+		t.Fatalf("stat: %v", err)
+	}
+	if info.Mode().Perm() != 0o755 {
+		t.Fatalf("expected mode 0755 preserved, got %o", info.Mode().Perm())
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("readdir: %v", err)
+	}
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), ".ygg-conflict-") {
+			t.Fatalf("leftover temp file: %s", e.Name())
+		}
+	}
+}
+
+func TestLiteralPathspecs_WildcardFilenames(t *testing.T) {
+	ctx := context.Background()
+	dir := initTestRepo(t)
+	writeTestFile(t, dir, "relatorio*.txt", "base star\n")
+	writeTestFile(t, dir, "relatorio1.txt", "base one\n")
+	writeTestFile(t, dir, "orig*.txt", "orig star\n")
+	writeTestFile(t, dir, "orig1.txt", "orig one\n")
+	runGitTest(t, dir, "add", "--", "relatorio*.txt", "relatorio1.txt", "orig*.txt", "orig1.txt")
+	runGitTest(t, dir, "commit", "-m", "init")
+
+	client := NewClient(dir)
+
+	// Modify both files and verify StageFile affects only relatorio*.txt.
+	writeTestFile(t, dir, "relatorio*.txt", "mod star\n")
+	writeTestFile(t, dir, "relatorio1.txt", "mod one\n")
+	if err := client.StageFile(ctx, "relatorio*.txt"); err != nil {
+		t.Fatalf("StageFile: %v", err)
+	}
+	statuses, _ := client.ListStatus(ctx)
+	byPath := map[string]FileStatus{}
+	for _, st := range statuses {
+		byPath[st.Path] = st
+	}
+	if !byPath["relatorio*.txt"].IsStaged || byPath["relatorio1.txt"].IsStaged {
+		t.Fatalf("StageFile globbed sibling file: %+v", byPath)
+	}
+
+	// Verify DiffFileWithContext scopes only to relatorio*.txt.
+	diff, err := client.DiffFileWithContext(ctx, byPath["relatorio*.txt"], false)
+	if err != nil {
+		t.Fatalf("DiffFileWithContext: %v", err)
+	}
+	if !strings.Contains(diff, "mod star") || strings.Contains(diff, "mod one") {
+		t.Fatalf("DiffFileWithContext leaked sibling file:\n%s", diff)
+	}
+
+	// Stage both, then verify UnstageFile affects only relatorio*.txt.
+	if err := client.StageFile(ctx, "relatorio1.txt"); err != nil {
+		t.Fatalf("StageFile relatorio1: %v", err)
+	}
+	if err := client.UnstageFile(ctx, "relatorio*.txt"); err != nil {
+		t.Fatalf("UnstageFile: %v", err)
+	}
+	statuses, _ = client.ListStatus(ctx)
+	byPath = map[string]FileStatus{}
+	for _, st := range statuses {
+		byPath[st.Path] = st
+	}
+	if byPath["relatorio*.txt"].IsStaged || !byPath["relatorio1.txt"].IsStaged {
+		t.Fatalf("UnstageFile globbed sibling file: %+v", byPath)
+	}
+
+	// Commit relatorio1.txt so we also verify DiffCommitFileWithContext & DiscardFile.
+	runGitTest(t, dir, "commit", "-m", "update one")
+	writeTestFile(t, dir, "relatorio*.txt", "mod star 2\n")
+	writeTestFile(t, dir, "relatorio1.txt", "mod one 2\n")
+	if err := client.DiscardFile(ctx, FileStatus{Path: "relatorio*.txt", IsUnstaged: true, WorkStatus: 'M'}); err != nil {
+		t.Fatalf("DiscardFile: %v", err)
+	}
+	starData, _ := os.ReadFile(filepath.Join(dir, "relatorio*.txt"))
+	oneData, _ := os.ReadFile(filepath.Join(dir, "relatorio1.txt"))
+	if string(starData) != "base star\n" || string(oneData) != "mod one 2\n" {
+		t.Fatalf("DiscardFile affected wrong file: star=%q one=%q", string(starData), string(oneData))
+	}
+
+	// Commit wildcard file and check DiffCommitFileWithContext.
+	writeTestFile(t, dir, "relatorio*.txt", "committed star\n")
+	writeTestFile(t, dir, "relatorio1.txt", "committed one\n")
+	runGitTest(t, dir, "add", "-A")
+	runGitTest(t, dir, "commit", "-m", "both committed")
+	headHash := runGitTest(t, dir, "rev-parse", "HEAD")
+	cdiff, err := client.DiffCommitFileWithContext(ctx, headHash, "relatorio*.txt", false)
+	if err != nil {
+		t.Fatalf("DiffCommitFileWithContext: %v", err)
+	}
+	if !strings.Contains(cdiff, "committed star") || strings.Contains(cdiff, "committed one") {
+		t.Fatalf("DiffCommitFileWithContext leaked sibling:\n%s", cdiff)
+	}
+
+	// Rename with wildcard in both sides must not unstage sibling orig1.txt.
+	runGitTest(t, dir, "mv", "orig*.txt", "dest*.txt")
+	writeTestFile(t, dir, "orig1.txt", "orig one staged\n")
+	runGitTest(t, dir, "add", "--", "orig1.txt")
+	statuses, _ = client.ListStatus(ctx)
+	var renameStatus FileStatus
+	for _, st := range statuses {
+		if st.IndexStatus == 'R' && st.Path == "dest*.txt" {
+			renameStatus = st
+		}
+	}
+	if renameStatus.OldPath != "orig*.txt" {
+		t.Fatalf("expected rename orig*.txt -> dest*.txt, got %+v", statuses)
+	}
+	if err := client.UnstageFileStatus(ctx, renameStatus); err != nil {
+		t.Fatalf("UnstageFileStatus rename: %v", err)
+	}
+	statuses, _ = client.ListStatus(ctx)
+	byPath = map[string]FileStatus{}
+	for _, st := range statuses {
+		byPath[st.Path] = st
+	}
+	if byPath["orig*.txt"].IsStaged || !byPath["orig1.txt"].IsStaged {
+		t.Fatalf("wildcard rename unstage touched sibling: %+v", byPath)
+	}
+}
+
+func TestUnstageFileStatus_RenameAndCopy(t *testing.T) {
+	ctx := context.Background()
+	dir := initTestRepo(t)
+	writeTestFile(t, dir, "a.txt", "rename content\n")
+	writeTestFile(t, dir, "orig.txt", "copy content\n")
+	runGitTest(t, dir, "add", ".")
+	runGitTest(t, dir, "commit", "-m", "init")
+
+	client := NewClient(dir)
+
+	// Stage rename a.txt -> b.txt
+	runGitTest(t, dir, "mv", "a.txt", "b.txt")
+	statuses, err := client.ListStatus(ctx)
+	if err != nil || len(statuses) != 1 || statuses[0].IndexStatus != 'R' {
+		t.Fatalf("expected single staged rename, got %+v err=%v", statuses, err)
+	}
+	if err := client.UnstageFileStatus(ctx, statuses[0]); err != nil {
+		t.Fatalf("UnstageFileStatus rename: %v", err)
+	}
+	statuses, err = client.ListStatus(ctx)
+	if err != nil {
+		t.Fatalf("ListStatus after unstage: %v", err)
+	}
+	for _, st := range statuses {
+		if st.IsStaged {
+			t.Fatalf("expected no staged deletion remaining after unstaging rename, got %+v", statuses)
+		}
+	}
+	data, err := os.ReadFile(filepath.Join(dir, "b.txt"))
+	if err != nil || string(data) != "rename content\n" {
+		t.Fatalf("expected b.txt preserved on disk, got %q err=%v", string(data), err)
+	}
+
+	// Stage copy orig.txt -> copy.txt (simulate staged C status explicitly)
+	writeTestFile(t, dir, "copy.txt", "copy content\n")
+	if err := client.StageFile(ctx, "copy.txt"); err != nil {
+		t.Fatalf("StageFile copy: %v", err)
+	}
+	copyStatus := FileStatus{Path: "copy.txt", OldPath: "orig.txt", IndexStatus: 'C', IsStaged: true}
+	if err := client.UnstageFileStatus(ctx, copyStatus); err != nil {
+		t.Fatalf("UnstageFileStatus copy: %v", err)
+	}
+	statuses, _ = client.ListStatus(ctx)
+	for _, st := range statuses {
+		if st.Path == "orig.txt" {
+			t.Fatalf("unstaging copy must leave orig.txt untouched, got %+v", statuses)
+		}
+		if st.Path == "copy.txt" && !st.IsUntracked {
+			t.Fatalf("expected copy.txt untracked after unstage, got %+v", st)
+		}
+	}
+}
+
+func TestDiscardFile_RejectsStagedOnlyTracked(t *testing.T) {
+	ctx := context.Background()
+	dir := initTestRepo(t)
+	writeTestFile(t, dir, "tracked.txt", "base\n")
+	writeTestFile(t, dir, "both.txt", "base\n")
+	writeTestFile(t, dir, "del.txt", "bye\n")
+	runGitTest(t, dir, "add", ".")
+	runGitTest(t, dir, "commit", "-m", "init")
+
+	client := NewClient(dir)
+
+	// Staged-only modification.
+	writeTestFile(t, dir, "tracked.txt", "staged only\n")
+	runGitTest(t, dir, "add", "tracked.txt")
+
+	// Staged-only deletion.
+	runGitTest(t, dir, "rm", "del.txt")
+
+	// Staged + unstaged edits.
+	writeTestFile(t, dir, "both.txt", "staged edit\n")
+	runGitTest(t, dir, "add", "both.txt")
+	writeTestFile(t, dir, "both.txt", "unstaged edit\n")
+
+	statuses, err := client.ListStatus(ctx)
+	if err != nil {
+		t.Fatalf("ListStatus: %v", err)
+	}
+	byPath := map[string]FileStatus{}
+	for _, st := range statuses {
+		byPath[st.Path] = st
+	}
+
+	if err := client.DiscardFile(ctx, byPath["tracked.txt"]); !errors.Is(err, ErrStagedOnlyDiscard) {
+		t.Fatalf("expected ErrStagedOnlyDiscard for M , got %v", err)
+	}
+	if err := client.DiscardFile(ctx, byPath["del.txt"]); !errors.Is(err, ErrStagedOnlyDiscard) {
+		t.Fatalf("expected ErrStagedOnlyDiscard for D , got %v", err)
+	}
+
+	if err := client.DiscardFile(ctx, byPath["both.txt"]); err != nil {
+		t.Fatalf("DiscardFile on MM: %v", err)
+	}
+	bothData, _ := os.ReadFile(filepath.Join(dir, "both.txt"))
+	if string(bothData) != "staged edit\n" {
+		t.Fatalf("expected staged edit preserved after working-tree discard, got %q", string(bothData))
+	}
+}
+
+func TestAddToGitignore_RootAnchoredAndEscaped(t *testing.T) {
+	ctx := context.Background()
+	dir := initTestRepo(t)
+	client := NewClient(dir)
+
+	targets := []string{
+		"notas.txt",
+		"#rascunho.txt",
+		"!manter.txt",
+		"a*b.txt",
+		"c[1].txt",
+		"espaco.txt ",
+	}
+	nonIgnored := []string{
+		"sub/notas.txt",
+		"sub/#rascunho.txt",
+		"a1b.txt",
+		"c1.txt",
+	}
+
+	for _, rel := range append(targets, nonIgnored...) {
+		writeTestFile(t, dir, rel, "x\n")
+	}
+
+	for _, rel := range targets {
+		added, err := client.AddToGitignore(ctx, rel)
+		if err != nil || !added {
+			t.Fatalf("AddToGitignore(%q): added=%v err=%v", rel, added, err)
+		}
+		addedDup, err := client.AddToGitignore(ctx, rel)
+		if err != nil || addedDup {
+			t.Fatalf("AddToGitignore duplicate(%q): added=%v err=%v", rel, addedDup, err)
+		}
+	}
+
+	checkIgnored := func(rel string) bool {
+		cmd := exec.Command("git", "-C", dir, "check-ignore", "-q", "--", rel)
+		return cmd.Run() == nil
+	}
+
+	for _, rel := range targets {
+		if !checkIgnored(rel) {
+			gi, _ := os.ReadFile(filepath.Join(dir, ".gitignore"))
+			t.Errorf("expected %q to be ignored; .gitignore:\n%s", rel, string(gi))
+		}
+	}
+	for _, rel := range nonIgnored {
+		if checkIgnored(rel) {
+			gi, _ := os.ReadFile(filepath.Join(dir, ".gitignore"))
+			t.Errorf("expected %q NOT to be ignored; .gitignore:\n%s", rel, string(gi))
+		}
+	}
+
+	if _, err := client.AddToGitignore(ctx, "bad\nentry"); err == nil {
+		t.Fatal("expected error for newline in gitignore entry")
+	}
+}
+
+func TestSwitchBranch_RemoteUpstreamMismatch(t *testing.T) {
+	ctx := context.Background()
+	originBare := t.TempDir()
+	forkBare := t.TempDir()
+	runGitTest(t, originBare, "init", "--bare", "-b", "main")
+	runGitTest(t, forkBare, "init", "--bare", "-b", "main")
+
+	seed := initTestRepo(t)
+	writeTestFile(t, seed, "base.txt", "base\n")
+	runGitTest(t, seed, "add", ".")
+	runGitTest(t, seed, "commit", "-m", "base")
+	runGitTest(t, seed, "remote", "add", "origin", originBare)
+	runGitTest(t, seed, "remote", "add", "fork", forkBare)
+	runGitTest(t, seed, "push", "-u", "origin", "main")
+	runGitTest(t, seed, "push", "fork", "main")
+
+	runGitTest(t, seed, "checkout", "-b", "feature")
+	writeTestFile(t, seed, "origin-only.txt", "from origin\n")
+	runGitTest(t, seed, "add", ".")
+	runGitTest(t, seed, "commit", "-m", "origin feature")
+	runGitTest(t, seed, "push", "origin", "feature")
+
+	runGitTest(t, seed, "checkout", "main")
+	runGitTest(t, seed, "branch", "-D", "feature")
+	runGitTest(t, seed, "checkout", "-b", "feature")
+	writeTestFile(t, seed, "fork-only.txt", "from fork\n")
+	runGitTest(t, seed, "add", ".")
+	runGitTest(t, seed, "commit", "-m", "fork feature")
+	runGitTest(t, seed, "push", "fork", "feature")
+
+	local := filepath.Join(t.TempDir(), "work")
+	if out, err := exec.Command("git", "clone", originBare, local).CombinedOutput(); err != nil {
+		t.Fatalf("clone: %v\n%s", err, string(out))
+	}
+	runGitTest(t, local, "config", "user.name", "Work")
+	runGitTest(t, local, "config", "user.email", "work@example.com")
+	runGitTest(t, local, "remote", "add", "fork", forkBare)
+	runGitTest(t, local, "fetch", "fork")
+
+	client := NewClient(local)
+	// Create local 'feature' tracking 'origin/feature', then return to 'main'.
+	if err := client.SwitchBranch(ctx, "origin/feature"); err != nil {
+		t.Fatalf("SwitchBranch origin/feature: %v", err)
+	}
+	if err := client.SwitchBranch(ctx, "main"); err != nil {
+		t.Fatalf("SwitchBranch main: %v", err)
+	}
+
+	// Selecting fork/feature must NOT silently switch to local 'feature'.
+	err := client.SwitchBranch(ctx, "fork/feature")
+	var conflictErr *RemoteBranchConflictError
+	if !errors.As(err, &conflictErr) {
+		t.Fatalf("expected RemoteBranchConflictError, got %v", err)
+	}
+	if conflictErr.RemoteRef != "fork/feature" || conflictErr.LocalName != "feature" || conflictErr.LocalUpstream != "origin/feature" {
+		t.Fatalf("unexpected conflict error: %+v", conflictErr)
+	}
+	state, _ := client.InspectRepo(ctx)
+	if state.Branch != "main" {
+		t.Fatalf("expected HEAD to remain on main, got %q", state.Branch)
+	}
+
+	if err := client.CheckBranchSwitch(ctx, "fork/feature"); !errors.As(err, &conflictErr) {
+		t.Fatalf("CheckBranchSwitch expected RemoteBranchConflictError, got %v", err)
+	}
+
+	// Matching remote still switches cleanly.
+	if err := client.SwitchBranch(ctx, "origin/feature"); err != nil {
+		t.Fatalf("SwitchBranch matching origin/feature: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(local, "origin-only.txt")); err != nil {
+		t.Fatalf("expected origin-only.txt on origin/feature: %v", err)
+	}
+
+	// Creating a new local tracking branch for fork/feature checks out fork's history.
+	if err := client.CreateTrackingBranch(ctx, "fork-feature", "fork/feature"); err != nil {
+		t.Fatalf("CreateTrackingBranch: %v", err)
+	}
+	state, _ = client.InspectRepo(ctx)
+	if state.Branch != "fork-feature" || state.Upstream != "fork/feature" {
+		t.Fatalf("expected fork-feature -> fork/feature, got %+v", state)
+	}
+	if _, err := os.Stat(filepath.Join(local, "fork-only.txt")); err != nil {
+		t.Fatalf("expected fork-only.txt on fork-feature: %v", err)
 	}
 }

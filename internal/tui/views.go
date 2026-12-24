@@ -117,6 +117,11 @@ func (m *Model) syncRightPane() {
 			return
 		}
 		f := files[m.fileIdx]
+		if !m.diffMatchesSelectedFile(f) {
+			m.viewport.SetContent(m.styles.itemMuted.Width(vpW).Render("Carregando diff..."))
+			m.viewport.GotoTop()
+			return
+		}
 		if f.IsConflicted {
 			m.viewport.SetContent(m.renderConflictPreview(m.diffText, vpW))
 		} else {
@@ -188,6 +193,10 @@ func (m *Model) syncDiffModalWithScroll(scrollToTarget bool) {
 			return
 		}
 		f := files[m.fileIdx]
+		if !m.diffMatchesSelectedFile(f) {
+			m.diffModalViewport.SetContent(m.styles.itemMuted.Render("Carregando diff..."))
+			return
+		}
 		if f.IsConflicted {
 			m.diffModalViewport.SetContent(m.renderConflictPreview(m.diffText, vpW))
 			return
@@ -946,7 +955,7 @@ func (m Model) renderDiffModal() string {
 			f := files[m.fileIdx]
 			badge, _ := m.fileBadge(f)
 			title = fmt.Sprintf("Visualizador de Diff :: %s %s (%d/%d)", badge, f.Path, m.fileIdx+1, len(files))
-			if !f.IsConflicted && !f.IsUntracked {
+			if !f.IsConflicted && !f.IsUntracked && m.diffMatchesSelectedFile(f) {
 				parsed := parseUnifiedDiff(m.diffText)
 				if m.fullFileDiff {
 					if len(parsed.changeBlocks) > 0 {
@@ -1089,10 +1098,35 @@ func (m Model) renderModal() string {
 			"Deseja forcar a exclusao (-D)?\n\n" +
 			m.styles.itemMuted.Render("Enter/f/s: forcar exclusao   Esc/n: cancelar")
 
+	case modalTrackRemoteBranch:
+		upstreamInfo := fmt.Sprintf("acompanha '%s'", m.modalLocalUpstream)
+		if m.modalLocalUpstream == "" {
+			upstreamInfo = "nao possui upstream configurado"
+		}
+		body = m.styles.modalTitle.Render("Upstream divergente") + "\n\n" +
+			m.styles.modalWarn.Render(fmt.Sprintf("A branch local '%s' ja existe e %s.", m.modalTarget, upstreamInfo)) + "\n" +
+			fmt.Sprintf("Para acompanhar '%s', escolha outro nome de branch local:\n", m.modalRemoteRef) +
+			m.input.View() + "\n\n" +
+			m.styles.itemMuted.Render("Enter: criar e trocar   Esc: cancelar")
+
 	case modalDiscard:
+		var detail string
+		switch {
+		case m.modalFile.IsUntracked:
+			detail = m.styles.modalWarn.Render(fmt.Sprintf("Remover permanentemente o arquivo nao rastreado '%s'?", m.modalTarget)) + "\n" +
+				"O arquivo sera excluido do disco. Esta acao nao pode ser desfeita."
+		case m.modalFile.IsStaged && !m.modalFile.IsUnstaged && m.modalFile.IndexStatus == 'A':
+			detail = m.styles.modalWarn.Render(fmt.Sprintf("Remover o novo arquivo preparado '%s' do indice e do disco?", m.modalTarget)) + "\n" +
+				"Esta acao nao pode ser desfeita."
+		case m.modalFile.IsStaged && m.modalFile.IsUnstaged:
+			detail = m.styles.modalWarn.Render(fmt.Sprintf("Descartar apenas as alteracoes da copia de trabalho em '%s'?", m.modalTarget)) + "\n" +
+				"As alteracoes ja preparadas no indice (staged) serao preservadas.\nEsta acao nao pode ser desfeita."
+		default:
+			detail = m.styles.modalWarn.Render(fmt.Sprintf("Descartar as alteracoes da copia de trabalho em '%s'?", m.modalTarget)) + "\n" +
+				"O arquivo sera restaurado a partir do indice/HEAD.\nEsta acao nao pode ser desfeita."
+		}
 		body = m.styles.modalTitle.Render("Descartar alteracoes") + "\n\n" +
-			m.styles.modalWarn.Render(fmt.Sprintf("Descartar todas as alteracoes em '%s'?", m.modalTarget)) + "\n" +
-			"Esta acao nao pode ser desfeita.\n\n" +
+			detail + "\n\n" +
 			m.styles.itemMuted.Render("Enter/s: descartar   Esc/n: cancelar")
 
 	case modalDiscardHunk:
@@ -1102,8 +1136,23 @@ func (m Model) renderModal() string {
 			m.styles.itemMuted.Render("Enter/s: descartar hunk   Esc/n: cancelar")
 
 	case modalDropStash:
+		label := m.modalTarget
+		if len(m.modalStash.Hash) >= 7 {
+			label = fmt.Sprintf("%s (%s)", m.modalTarget, m.modalStash.Hash[:7])
+		}
+		untrackedWarn := ""
+		if m.modalStash.HasUntracked {
+			countLabel := "arquivo(s) nao rastreado(s)"
+			if m.modalStash.UntrackedCount == 1 {
+				countLabel = "1 arquivo nao rastreado (novo)"
+			} else if m.modalStash.UntrackedCount > 1 {
+				countLabel = fmt.Sprintf("%d arquivos nao rastreados (novos)", m.modalStash.UntrackedCount)
+			}
+			untrackedWarn = m.styles.modalWarn.Render("Atencao: contem "+countLabel+" que tambem sera(ao) perdido(s).") + "\n"
+		}
 		body = m.styles.modalTitle.Render("Descartar stash") + "\n\n" +
-			m.styles.modalWarn.Render(fmt.Sprintf("Excluir permanentemente o stash '%s'?", m.modalTarget)) + "\n" +
+			m.styles.modalWarn.Render(fmt.Sprintf("Excluir permanentemente o stash '%s'?", label)) + "\n" +
+			untrackedWarn +
 			"Esta acao nao pode ser desfeita.\n\n" +
 			m.styles.itemMuted.Render("Enter/s: excluir stash   Esc/n: cancelar")
 

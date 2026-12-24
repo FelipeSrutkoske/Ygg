@@ -11,26 +11,34 @@ import (
 )
 
 type conflictResolverState struct {
-	file        git.ConflictFile
-	isBinary    bool
-	activeBlock int
-	viewport    viewport.Model
-	feedback    string
+	file               git.ConflictFile
+	rawContent         string
+	fileVersion        string
+	externallyModified bool
+	diskContent        string
+	diskIsBinary       bool
+	showExternalDiff   bool
+	isBinary           bool
+	activeBlock        int
+	viewport           viewport.Model
+	feedback           string
 }
 
-func newConflictResolver(path, raw string, isBinary bool) conflictResolverState {
+func newConflictResolver(path, raw, version string, isBinary bool) conflictResolverState {
 	vp := viewport.New()
 	cf := git.ParseConflictFile(path, raw)
 	return conflictResolverState{
 		file:        cf,
+		rawContent:  raw,
+		fileVersion: version,
 		isBinary:    isBinary,
 		activeBlock: 0,
 		viewport:    vp,
 	}
 }
 
-func (m *Model) openConflictResolver(path, raw string, isBinary bool) {
-	m.conflict = newConflictResolver(path, raw, isBinary)
+func (m *Model) openConflictResolver(path, raw, version string, isBinary bool) {
+	m.conflict = newConflictResolver(path, raw, version, isBinary)
 	m.modal = modalConflictResolver
 	m.resizeViewport()
 	m.syncConflictResolverViewport()
@@ -69,6 +77,11 @@ func (m *Model) syncConflictResolverViewport() {
 	m.resizeConflictViewport()
 	vpW := max(24, m.conflict.viewport.Width())
 
+	if m.conflict.showExternalDiff {
+		m.conflict.viewport.SetContent(m.renderExternalConflictDiff(vpW))
+		return
+	}
+
 	if m.conflict.isBinary || len(m.conflict.file.Blocks) == 0 {
 		m.conflict.viewport.SetContent(m.renderConflictFallbackBody(vpW))
 		return
@@ -85,6 +98,11 @@ func (m *Model) syncConflictResolverViewport() {
 	sh := newSyntaxHighlighter(m.conflict.file.Path, m.styles.theme.ChromaStyle)
 
 	var sections []string
+
+	if m.conflict.file.HasIssues() {
+		sections = append(sections, m.renderConflictIssuesBanner(vpW))
+		sections = append(sections, "")
+	}
 
 	// Block header + choice status badge
 	var statusBadge string
@@ -237,7 +255,126 @@ func (m Model) conflictBlockContext(blockIdx, radius int) (before, after []strin
 	return before, after
 }
 
+func (m Model) renderConflictIssuesBanner(width int) string {
+	lines := []string{
+		clampSingleLine(m.styles.modalWarn.Render(fmt.Sprintf("⚠ %d bloco(s) incompleto(s) ou malformado(s) detectado(s) — finalizacao guiada bloqueada:", len(m.conflict.file.Issues))), width),
+	}
+	for _, iss := range m.conflict.file.Issues {
+		lines = append(lines, clampSingleLine(m.styles.itemMuted.Render(truncateText(fmt.Sprintf("  Linha %d: %s", iss.StartLine, iss.Message), width)), width))
+	}
+	lines = append(lines, clampSingleLine(m.styles.itemMuted.Render("  Revise manualmente pressionando [e] ($EDITOR)."), width))
+	return strings.Join(lines, "\n")
+}
+
+func splitDisplayLines(s string) []string {
+	if s == "" {
+		return nil
+	}
+	lines := strings.Split(strings.ReplaceAll(s, "\r\n", "\n"), "\n")
+	if len(lines) > 0 && lines[len(lines)-1] == "" {
+		lines = lines[:len(lines)-1]
+	}
+	return lines
+}
+
+type conflictDiffLine struct {
+	op   byte
+	text string
+}
+
+func diffLinesUnified(a, b []string) []conflictDiffLine {
+	const maxCells = 40000
+	n, m := len(a), len(b)
+	if n*m > maxCells {
+		out := make([]conflictDiffLine, 0, n+m)
+		for _, line := range a {
+			out = append(out, conflictDiffLine{op: '-', text: line})
+		}
+		for _, line := range b {
+			out = append(out, conflictDiffLine{op: '+', text: line})
+		}
+		return out
+	}
+
+	dp := make([][]int, n+1)
+	for i := range dp {
+		dp[i] = make([]int, m+1)
+	}
+	for i := n - 1; i >= 0; i-- {
+		for j := m - 1; j >= 0; j-- {
+			if a[i] == b[j] {
+				dp[i][j] = dp[i+1][j+1] + 1
+			} else if dp[i+1][j] >= dp[i][j+1] {
+				dp[i][j] = dp[i+1][j]
+			} else {
+				dp[i][j] = dp[i][j+1]
+			}
+		}
+	}
+
+	var out []conflictDiffLine
+	i, j := 0, 0
+	for i < n && j < m {
+		switch {
+		case a[i] == b[j]:
+			out = append(out, conflictDiffLine{op: ' ', text: a[i]})
+			i++
+			j++
+		case dp[i+1][j] >= dp[i][j+1]:
+			out = append(out, conflictDiffLine{op: '-', text: a[i]})
+			i++
+		default:
+			out = append(out, conflictDiffLine{op: '+', text: b[j]})
+			j++
+		}
+	}
+	for ; i < n; i++ {
+		out = append(out, conflictDiffLine{op: '-', text: a[i]})
+	}
+	for ; j < m; j++ {
+		out = append(out, conflictDiffLine{op: '+', text: b[j]})
+	}
+	return out
+}
+
+func (m Model) renderExternalConflictDiff(width int) string {
+	lines := []string{
+		clampSingleLine(m.styles.modalWarn.Render("Comparacao: versao carregada no resolvedor (-) vs disco atual (+)"), width),
+		m.styles.itemMuted.Render(strings.Repeat("─", width)),
+	}
+	if m.conflict.diskIsBinary {
+		lines = append(lines, clampSingleLine(m.styles.modalWarn.Render("O arquivo atual no disco e binario. Pressione [r] para recarregar ou [e] para abrir no $EDITOR."), width))
+		return strings.Join(lines, "\n")
+	}
+	ops := diffLinesUnified(splitDisplayLines(m.conflict.rawContent), splitDisplayLines(m.conflict.diskContent))
+	if len(ops) == 0 {
+		lines = append(lines, clampSingleLine(m.styles.emptyState.Render("(ambas as versoes estao vazias)"), width))
+		return strings.Join(lines, "\n")
+	}
+	for _, op := range ops {
+		clean := sanitizeDiffText(op.text)
+		switch op.op {
+		case '-':
+			lines = append(lines, clampSingleLine(m.styles.diffDelLine.Render(padRightDisplayWidth("- "+clean, width)), width))
+		case '+':
+			lines = append(lines, clampSingleLine(m.styles.diffAddLine.Render(padRightDisplayWidth("+ "+clean, width)), width))
+		default:
+			lines = append(lines, clampSingleLine(m.styles.itemNormal.Render(fitRunesWidth("  "+clean, width)), width))
+		}
+	}
+	return strings.Join(lines, "\n")
+}
+
 func (m Model) renderConflictFallbackBody(width int) string {
+	if !m.conflict.isBinary && m.conflict.file.HasIssues() {
+		lines := []string{
+			m.renderConflictIssuesBanner(width),
+			"",
+			m.styles.itemNormal.Render("  [e] Abrir no $EDITOR para revisao manual"),
+			m.styles.itemMuted.Render("  [Esc] Voltar"),
+		}
+		return strings.Join(lines, "\n")
+	}
 	var msg string
 	if m.conflict.isBinary {
 		msg = "Este arquivo e binario e nao pode ser mesclado linha a linha."
@@ -262,11 +399,61 @@ func (m Model) handleConflictResolverKey(msg tea.KeyPressMsg) (tea.Model, tea.Cm
 	path := m.conflict.file.Path
 
 	if k == "esc" || k == "q" {
+		if m.conflict.showExternalDiff {
+			m.conflict.showExternalDiff = false
+			m.syncConflictResolverViewport()
+			m.conflict.viewport.GotoTop()
+			return m, nil
+		}
 		m.modal = modalNone
 		return m, nil
 	}
 	if k == "e" {
 		return m, openEditorCmd(m.state.RootDir, path)
+	}
+	if m.conflict.externallyModified {
+		switch k {
+		case "c":
+			m.conflict.showExternalDiff = !m.conflict.showExternalDiff
+			m.syncConflictResolverViewport()
+			m.conflict.viewport.GotoTop()
+			return m, nil
+		case "r":
+			m.loading = true
+			return m, tea.Batch(m.spinner.Tick, loadConflictFileCmd(m.client, path))
+		case "up", "k":
+			m.conflict.viewport.ScrollUp(1)
+			return m, nil
+		case "down", "j":
+			m.conflict.viewport.ScrollDown(1)
+			return m, nil
+		case "pgup", "ctrl+u", "K":
+			m.conflict.viewport.HalfPageUp()
+			return m, nil
+		case "pgdown", "ctrl+d", "J":
+			m.conflict.viewport.HalfPageDown()
+			return m, nil
+		case "g", "home":
+			m.conflict.viewport.GotoTop()
+			return m, nil
+		case "G", "end":
+			m.conflict.viewport.GotoBottom()
+			return m, nil
+		case "enter", "s":
+			m.conflict.feedback = "Arquivo alterado externamente! Pressione [c] para comparar ou [r] para recarregar antes de salvar."
+			m.syncConflictResolverViewport()
+			return m, nil
+		}
+		return m, nil
+	}
+
+	if !m.conflict.isBinary && m.conflict.file.HasIssues() && len(m.conflict.file.Blocks) == 0 {
+		if k == "enter" || k == "s" || k == "1" || k == "2" || k == "3" {
+			iss := m.conflict.file.Issues[0]
+			m.conflict.feedback = fmt.Sprintf("Conflito incompleto (linha %d): revise manualmente no $EDITOR ('e').", iss.StartLine)
+			m.syncConflictResolverViewport()
+		}
+		return m, nil
 	}
 
 	if m.conflict.isBinary || len(m.conflict.file.Blocks) == 0 {
@@ -339,6 +526,12 @@ func (m Model) handleConflictResolverKey(msg tea.KeyPressMsg) (tea.Model, tea.Cm
 	case "G", "end":
 		m.conflict.viewport.GotoBottom()
 	case "enter", "s":
+		if m.conflict.file.HasIssues() {
+			iss := m.conflict.file.Issues[0]
+			m.conflict.feedback = fmt.Sprintf("Finalizacao guiada bloqueada: conflito incompleto na linha %d (%s). Use [e] $EDITOR.", iss.StartLine, iss.Message)
+			m.syncConflictResolverViewport()
+			return m, nil
+		}
 		if !m.conflict.file.AllResolved() {
 			rem := len(m.conflict.file.Blocks) - m.conflict.file.ResolvedCount()
 			if rem == 1 {
@@ -359,9 +552,8 @@ func (m Model) handleConflictResolverKey(msg tea.KeyPressMsg) (tea.Model, tea.Cm
 			m.syncConflictResolverViewport()
 			return m, nil
 		}
-		m.modal = modalNone
 		m.loading = true
-		return m, tea.Batch(m.spinner.Tick, saveResolvedConflictCmd(m.client, path, resolved))
+		return m, tea.Batch(m.spinner.Tick, saveResolvedConflictCmd(m.client, path, m.conflict.fileVersion, resolved))
 	}
 	return m, nil
 }
@@ -376,7 +568,9 @@ func (m Model) renderConflictResolverModal() string {
 
 	var progressBadge string
 	total := len(m.conflict.file.Blocks)
-	if !m.conflict.isBinary && total > 0 {
+	if !m.conflict.isBinary && m.conflict.file.HasIssues() {
+		progressBadge = m.styles.conflictPendingBadge.Render(fmt.Sprintf("⚠ %d incompleto(s) — revise no $EDITOR", len(m.conflict.file.Issues)))
+	} else if !m.conflict.isBinary && total > 0 {
 		resolved := m.conflict.file.ResolvedCount()
 		var dots strings.Builder
 		for i, b := range m.conflict.file.Blocks {
@@ -389,7 +583,7 @@ func (m Model) renderConflictResolverModal() string {
 				dots.WriteString("○")
 			}
 		}
-		if resolved == total {
+		if resolved == total && !m.conflict.externallyModified {
 			progressBadge = m.styles.conflictResolvedBadge.Render(fmt.Sprintf("✓ %d/%d resolvidos — Enter para salvar", resolved, total))
 		} else {
 			progressBadge = m.styles.conflictPendingBadge.Render(fmt.Sprintf("%s  %d/%d resolvidos", dots.String(), resolved, total))
@@ -414,8 +608,14 @@ func (m Model) renderConflictResolverModal() string {
 	}
 
 	controls := "[1] Sua  [2] Recebida  [3] Ambas  [u] Desfazer  [n/N] Conflito  [A/T] Todos  [Enter] Salvar  [e] $EDITOR  [Esc] Voltar"
-	if m.conflict.isBinary || total == 0 {
-		controls = "[1] Manter nossa versao  [2] Aceitar recebida  [e] $EDITOR  [Esc] Voltar"
+	if m.conflict.externallyModified {
+		controls = "[c] Comparar  [r] Recarregar  [e] $EDITOR  [Esc] Voltar"
+	} else if m.conflict.isBinary || total == 0 {
+		if !m.conflict.isBinary && m.conflict.file.HasIssues() {
+			controls = "[e] Abrir no $EDITOR  [Esc] Voltar"
+		} else {
+			controls = "[1] Manter nossa versao  [2] Aceitar recebida  [e] $EDITOR  [Esc] Voltar"
+		}
 	}
 
 	parts = append(parts,
@@ -440,8 +640,20 @@ func (m Model) renderConflictPreview(raw string, width int) string {
 	}
 
 	cf := git.ParseConflictFile("", raw)
-	if len(cf.Blocks) == 0 {
+	if len(cf.Blocks) == 0 && !cf.HasIssues() {
 		return clampSingleLine(m.styles.modalWarn.Render("Conflito estrutural detectado. Pressione Enter para resolver."), width)
+	}
+
+	var out []string
+	if cf.HasIssues() {
+		out = append(out, clampSingleLine(m.styles.modalWarn.Render(fmt.Sprintf("⚠ %d bloco(s) incompleto(s) ou malformado(s) — revise no $EDITOR", len(cf.Issues))), width))
+		for _, iss := range cf.Issues {
+			out = append(out, clampSingleLine(m.styles.itemMuted.Render(truncateText(fmt.Sprintf("  Linha %d: %s", iss.StartLine, iss.Message), width)), width))
+		}
+		out = append(out, m.styles.itemMuted.Render(strings.Repeat("─", width)))
+	}
+	if len(cf.Blocks) == 0 {
+		return strings.Join(out, "\n")
 	}
 
 	countLabel := "1 conflito encontrado neste arquivo"
@@ -449,10 +661,10 @@ func (m Model) renderConflictPreview(raw string, width int) string {
 		countLabel = fmt.Sprintf("%d conflitos encontrados neste arquivo", len(cf.Blocks))
 	}
 
-	out := []string{
+	out = append(out,
 		clampSingleLine(m.styles.conflictPendingBadge.Render("⚠ "+countLabel)+"  "+m.styles.itemMuted.Render("Enter para resolver"), width),
 		m.styles.itemMuted.Render(strings.Repeat("─", width)),
-	}
+	)
 
 	for i, b := range cf.Blocks {
 		hdr := fmt.Sprintf("─── Conflito %d/%d (Linha %d) ", i+1, len(cf.Blocks), b.StartLine)

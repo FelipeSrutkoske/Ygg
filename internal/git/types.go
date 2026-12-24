@@ -88,6 +88,12 @@ type FileStatus struct {
 	IsUnstaged   bool
 }
 
+// IsStagedOnlyTracked reports whether the file is tracked and has only staged changes
+// (excluding newly added files with IndexStatus 'A').
+func (f FileStatus) IsStagedOnlyTracked() bool {
+	return f.IsStaged && !f.IsUnstaged && !f.IsUntracked && !f.IsConflicted && f.IndexStatus != 'A'
+}
+
 type Commit struct {
 	Hash         string
 	Subject      string
@@ -103,10 +109,22 @@ type CommitFile struct {
 }
 
 type StashEntry struct {
-	Index        int
-	Ref          string
-	Message      string
-	RelativeDate string
+	Index          int
+	Ref            string
+	Hash           string
+	Message        string
+	RelativeDate   string
+	HasUntracked   bool
+	UntrackedCount int
+	parentHashes   []string
+}
+
+// ConflictSnapshot captures a conflicted file's content and revision fingerprint at load time.
+type ConflictSnapshot struct {
+	Path     string
+	Content  string
+	IsBinary bool
+	Version  string
 }
 
 type MergeResult struct {

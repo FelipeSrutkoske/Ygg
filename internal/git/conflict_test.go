@@ -215,3 +215,89 @@ func TestConflictFile_NextUnresolvedAndResolveAll(t *testing.T) {
 		t.Fatalf("expected error on unresolved block")
 	}
 }
+
+func TestParseConflictFile_IncompleteAndMalformedBlocks(t *testing.T) {
+	tests := []struct {
+		name string
+		raw  string
+	}{
+		{
+			name: "diff2 valid plus missing closing marker",
+			raw: strings.Join([]string{
+				"top",
+				"<<<<<<< HEAD",
+				"ours 1",
+				"=======",
+				"theirs 1",
+				">>>>>>> feat",
+				"mid",
+				"<<<<<<< HEAD",
+				"ours 2",
+				"=======",
+				"theirs 2",
+			}, "\n") + "\n",
+		},
+		{
+			name: "diff3 valid plus missing closing marker",
+			raw: strings.Join([]string{
+				"top",
+				"<<<<<<< HEAD",
+				"ours 1",
+				"||||||| base",
+				"base 1",
+				"=======",
+				"theirs 1",
+				">>>>>>> feat",
+				"mid",
+				"<<<<<<< HEAD",
+				"ours 2",
+				"||||||| base",
+				"base 2",
+				"=======",
+				"theirs 2",
+			}, "\n") + "\n",
+		},
+		{
+			name: "diff2 truncated before separator",
+			raw:  "<<<<<<< HEAD\nours only\n",
+		},
+		{
+			name: "diff3 truncated in base section",
+			raw:  "<<<<<<< HEAD\nours\n||||||| base\nbase only\n",
+		},
+		{
+			name: "nested opening marker before closing",
+			raw:  "<<<<<<< HEAD\nours 1\n<<<<<<< HEAD\nours 2\n=======\ntheirs 2\n>>>>>>> feat\n",
+		},
+		{
+			name: "orphan closing marker",
+			raw:  "normal\n>>>>>>> feat\n",
+		},
+		{
+			name: "orphan separator marker",
+			raw:  "normal\n=======\n",
+		},
+		{
+			name: "orphan base marker",
+			raw:  "normal\n||||||| merged common ancestors\n",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			cf := ParseConflictFile("conflict.txt", tc.raw)
+			if !cf.HasIssues() {
+				t.Fatalf("expected HasIssues()=true, got issues=%+v blocks=%+v", cf.Issues, cf.Blocks)
+			}
+			for i := range cf.Blocks {
+				cf.ResolveBlock(i, ChoiceOurs)
+			}
+			if cf.AllResolved() {
+				t.Fatalf("expected AllResolved()=false when malformed blocks exist")
+			}
+			if _, err := cf.BuildResolvedContent(); !errors.Is(err, ErrMalformedConflict) {
+				t.Fatalf("expected ErrMalformedConflict, got %v", err)
+			}
+		})
+	}
+}

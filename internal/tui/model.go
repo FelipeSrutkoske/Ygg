@@ -30,6 +30,8 @@ const (
 	tabStashes
 )
 
+const commitPageSize = 50
+
 type modalKind int
 
 const (
@@ -40,6 +42,7 @@ const (
 	modalDeleteBranch
 	modalForceDelete
 	modalStashSwitch
+	modalTrackRemoteBranch
 	modalCommit
 	modalAPIKey
 	modalDiscard
@@ -97,18 +100,23 @@ type Model struct {
 	lastListWheelAt   time.Time
 	lastListWheelDir  int
 	diffReqSeq        int
+	diffLoadedSeq     int
+	diffLoadedFull    bool
 
-	modal             modalKind
-	apiKeyReturnModal modalKind
-	apiKeyRunGenerate bool
-	modalTarget       string
-	modalFile         git.FileStatus
-	modalHunkPatch    string
-	modalHunkStaged   bool
-	returnToDiff      bool
-	modalChoice       int
-	input             textinput.Model
-	commitInput       textarea.Model
+	modal              modalKind
+	apiKeyReturnModal  modalKind
+	apiKeyRunGenerate  bool
+	modalTarget        string
+	modalRemoteRef     string
+	modalLocalUpstream string
+	modalStash         git.StashEntry
+	modalFile          git.FileStatus
+	modalHunkPatch     string
+	modalHunkStaged    bool
+	returnToDiff       bool
+	modalChoice        int
+	input              textinput.Model
+	commitInput        textarea.Model
 
 	viewport viewport.Model
 	spinner  spinner.Model
@@ -257,7 +265,22 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.status += " — todos resolvidos! Pressione 'C' para continuar."
 		}
 		if m.activeTab == tabCommits && m.state.Kind != git.KindNotARepo {
-			return m, loadCommitsWithSilentCmd(m.client, m.historyRef(), msg.silent)
+			ref := m.historyRef()
+			limit := commitPageSize
+			if msg.silent && m.commitsRef == ref && len(m.commits) > limit {
+				limit = len(m.commits)
+			}
+			return m, loadCommitsWithLimitCmd(m.client, ref, limit, msg.silent)
+		}
+		if m.activeTab == tabChanges && prevFilePath != "" {
+			curPath := ""
+			if vis := m.visibleFiles(); len(vis) > 0 && m.fileIdx >= 0 && m.fileIdx < len(vis) {
+				curPath = vis[m.fileIdx].Path
+			}
+			if curPath != prevFilePath {
+				m.clearLoadedDiff()
+				return m, m.refreshSelectionWithSilentCmd(false)
+			}
 		}
 		return m, m.refreshSelectionWithSilentCmd(msg.silent)
 
@@ -273,11 +296,24 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				return m, nil
 			}
 		}
-		if msg.silent && msg.err != nil {
+		if msg.silent && (msg.err != nil || m.loadingMoreCommits) {
 			return m, nil
 		}
 		if msg.silent && msg.ref == m.commitsRef && commitsEqual(m.commits, msg.commits) {
 			return m, nil
+		}
+		prevCommitHash := ""
+		prevCommitFileIdx := m.commitFileIdx
+		prevCommitFiles := m.commitFiles
+		sameRef := msg.ref == m.commitsRef
+		if sameRef && m.activeTab == tabCommits {
+			if vis := m.visibleCommits(); len(vis) > 0 && m.commitIdx >= 0 && m.commitIdx < len(vis) {
+				prevCommitHash = vis[m.commitIdx].Hash
+			}
+		}
+		limit := msg.limit
+		if limit <= 0 {
+			limit = commitPageSize
 		}
 		m.commitsRef = msg.ref
 		m.loadingMoreCommits = false
@@ -292,11 +328,28 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		m.commits = msg.commits
-		m.commitsHasMore = len(msg.commits) >= 50
+		m.commitsHasMore = len(msg.commits) >= limit
+		keptCommit := false
+		if prevCommitHash != "" {
+			for i, c := range m.visibleCommits() {
+				if c.Hash == prevCommitHash {
+					m.commitIdx = i
+					keptCommit = true
+					break
+				}
+			}
+		}
 		m.clampCursors()
 		if m.activeTab == tabCommits {
 			vis := m.visibleCommits()
 			if len(vis) > 0 {
+				if msg.silent && keptCommit {
+					m.commitFiles = prevCommitFiles
+					if prevCommitFileIdx >= 0 && prevCommitFileIdx <= len(prevCommitFiles) {
+						m.commitFileIdx = prevCommitFileIdx
+					}
+					return m, m.loadSelectedCommitFileWithSilentCmd(true)
+				}
 				return m, loadCommitDiffWithSilentCmd(m.client, vis[m.commitIdx].Hash, msg.silent)
 			}
 			m.commitDiffText = ""
@@ -320,7 +373,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		m.commits = append(m.commits, msg.commits...)
-		m.commitsHasMore = len(msg.commits) >= 50
+		m.commitsHasMore = len(msg.commits) >= commitPageSize
 		if len(msg.commits) > 0 && m.commitIdx < len(m.commits)-1 {
 			m.commitIdx++
 			m.commitFileIdx = 0
@@ -337,21 +390,33 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if len(files) == 0 || m.fileIdx < 0 || m.fileIdx >= len(files) {
 			return m, nil
 		}
-		return m, loadDiffSeqCmd(m.client, files[m.fileIdx], m.fullFileDiff, m.diffReqSeq, false)
+		return m, loadDiffSeqCmd(m.client, m.activeTab, files[m.fileIdx], m.fullFileDiff, m.diffReqSeq, false)
 
 	case diffLoadedMsg:
-		if msg.reqSeq > 0 && msg.reqSeq != m.diffReqSeq && !msg.silent {
+		if msg.tab != m.activeTab || m.activeTab != tabChanges {
+			return m, nil
+		}
+		if msg.reqSeq != m.diffReqSeq {
+			return m, nil
+		}
+		if msg.fullFile != m.fullFileDiff {
+			return m, nil
+		}
+		files := m.visibleFiles()
+		if len(files) == 0 || m.fileIdx < 0 || m.fileIdx >= len(files) || files[m.fileIdx].Path != msg.path {
 			return m, nil
 		}
 		if msg.silent {
 			if msg.err != nil {
 				return m, nil
 			}
-			if msg.path == m.diffPath && msg.diff == m.diffText {
+			if msg.path == m.diffPath && msg.reqSeq == m.diffLoadedSeq && msg.fullFile == m.diffLoadedFull && msg.diff == m.diffText {
 				return m, nil
 			}
 		}
 		m.diffPath = msg.path
+		m.diffLoadedSeq = msg.reqSeq
+		m.diffLoadedFull = msg.fullFile
 		if msg.err != nil {
 			m.diffText = ""
 			m.viewport.SetContent(m.styles.bannerError.Render("Erro ao carregar diff: " + msg.err.Error()))
@@ -376,6 +441,13 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case commitDiffLoadedMsg:
+		if m.activeTab != tabCommits {
+			return m, nil
+		}
+		commits := m.visibleCommits()
+		if len(commits) == 0 || m.commitIdx < 0 || m.commitIdx >= len(commits) || commits[m.commitIdx].Hash != msg.hash {
+			return m, nil
+		}
 		if msg.silent {
 			if msg.err != nil {
 				return m, nil
@@ -417,6 +489,13 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case stashDiffLoadedMsg:
+		if m.activeTab != tabStashes {
+			return m, nil
+		}
+		stashes := m.visibleStashes()
+		if len(stashes) == 0 || m.stashIdx < 0 || m.stashIdx >= len(stashes) || stashes[m.stashIdx].Ref != msg.ref {
+			return m, nil
+		}
 		if msg.silent {
 			if msg.err != nil {
 				return m, nil
@@ -457,12 +536,51 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.lastGitCmd = msg.lastCmd
 		}
 		if msg.err != nil {
+			var remoteConflict *git.RemoteBranchConflictError
+			if errors.As(msg.err, &remoteConflict) {
+				m.openTrackRemoteBranchModal(remoteConflict)
+				return m, nil
+			}
 			m.errMsg = msg.err.Error()
 			m.status = ""
+			if errors.Is(msg.err, git.ErrStashChanged) {
+				return m, m.reloadRepo()
+			}
 			return m, nil
 		}
 		m.errMsg = ""
 		m.status = msg.message
+		return m, m.reloadRepo()
+
+	case conflictSaveDoneMsg:
+		m.loading = false
+		if msg.lastCmd != "" {
+			m.lastGitCmd = msg.lastCmd
+		}
+		if msg.err != nil {
+			var changedErr *git.ConflictFileChangedError
+			if errors.As(msg.err, &changedErr) {
+				m.conflict.externallyModified = true
+				m.conflict.diskContent = changedErr.DiskContent
+				m.conflict.diskIsBinary = changedErr.IsBinary
+				m.conflict.showExternalDiff = false
+				m.conflict.feedback = "Arquivo alterado externamente! Nada foi gravado. [c] Comparar  [r] Recarregar  [e] $EDITOR"
+				m.syncConflictResolverViewport()
+				return m, nil
+			}
+			if errors.Is(msg.err, git.ErrConflictFileChanged) {
+				m.conflict.externallyModified = true
+				m.conflict.feedback = "Arquivo alterado externamente! Nada foi gravado. [r] Recarregar  [e] $EDITOR"
+				m.syncConflictResolverViewport()
+				return m, nil
+			}
+			m.conflict.feedback = msg.err.Error()
+			m.syncConflictResolverViewport()
+			return m, nil
+		}
+		m.modal = modalNone
+		m.errMsg = ""
+		m.status = fmt.Sprintf("Conflito salvo e preparado: %s", msg.path)
 		return m, m.reloadRepo()
 
 	case commitMsgGeneratedMsg:
@@ -531,12 +649,13 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case conflictFileLoadedMsg:
+		m.loading = false
 		if msg.err != nil {
 			m.errMsg = msg.err.Error()
 			return m, nil
 		}
 		m.errMsg = ""
-		m.openConflictResolver(msg.path, msg.content, msg.isBinary)
+		m.openConflictResolver(msg.path, msg.content, msg.version, msg.isBinary)
 		return m, nil
 
 	case editorFinishedMsg:
@@ -558,7 +677,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			var cmd tea.Cmd
 			m.input, cmd = m.input.Update(tea.PasteMsg{Content: strings.TrimSpace(msg.Content)})
 			return m, cmd
-		case modalCreateBranch, modalRenameBranch, modalCreateStash, modalCommit:
+		case modalCreateBranch, modalRenameBranch, modalTrackRemoteBranch, modalCreateStash, modalCommit:
 			var cmd tea.Cmd
 			m.input, cmd = m.input.Update(msg)
 			return m, cmd
@@ -600,6 +719,35 @@ func commitsEqual(a, b []git.Commit) bool {
 		}
 	}
 	return true
+}
+
+func (m *Model) openTrackRemoteBranchModal(conflict *git.RemoteBranchConflictError) {
+	m.errMsg = ""
+	m.status = ""
+	m.modal = modalTrackRemoteBranch
+	m.modalTarget = conflict.LocalName
+	m.modalRemoteRef = conflict.RemoteRef
+	m.modalLocalUpstream = conflict.LocalUpstream
+	suggested := strings.ReplaceAll(conflict.RemoteRef, "/", "-")
+	m.input.EchoMode = textinput.EchoNormal
+	m.input.SetValue(suggested)
+	m.input.CursorEnd()
+	m.input.Placeholder = "nome-da-branch-local"
+	m.input.Focus()
+}
+
+func (m *Model) clearLoadedDiff() {
+	m.diffText = ""
+	m.diffPath = ""
+	m.diffLoadedSeq = 0
+	m.diffLoadedFull = m.fullFileDiff
+}
+
+func (m Model) diffMatchesSelectedFile(f git.FileStatus) bool {
+	return m.activeTab == tabChanges &&
+		m.diffPath == f.Path &&
+		m.diffLoadedSeq == m.diffReqSeq &&
+		m.diffLoadedFull == m.fullFileDiff
 }
 
 func (m *Model) openAPIKeyModal(returnTo modalKind, runGenerate bool, errMsg string) {
@@ -729,25 +877,38 @@ func (m *Model) refreshSelectionWithSilentCmd(silent bool) tea.Cmd {
 			return nil
 		}
 		targetRef := branches[m.branchIdx].Name
+		limit := commitPageSize
+		if silent && m.commitsRef == targetRef && len(m.commits) > limit {
+			limit = len(m.commits)
+		}
 		if !silent && m.commitsRef != targetRef {
 			m.commits = nil
 			m.commitsRef = ""
 			m.syncRightPane()
 		}
-		return loadCommitsWithSilentCmd(m.client, targetRef, silent)
+		return loadCommitsWithLimitCmd(m.client, targetRef, limit, silent)
 
 	case tabChanges:
 		files := m.visibleFiles()
 		if len(files) == 0 {
-			m.diffText = ""
-			m.diffPath = ""
+			m.clearLoadedDiff()
 			m.syncRightPane()
 			return nil
 		}
+		selected := files[m.fileIdx]
 		if !silent {
 			m.diffReqSeq++
+			if m.diffPath != selected.Path || m.diffLoadedFull != m.fullFileDiff {
+				m.clearLoadedDiff()
+				m.syncRightPane()
+				if m.modal == modalDiffView {
+					m.syncDiffModal()
+				}
+			}
+		} else if m.diffReqSeq == 0 {
+			m.diffReqSeq = 1
 		}
-		return loadDiffSeqCmd(m.client, files[m.fileIdx], m.fullFileDiff, m.diffReqSeq, silent)
+		return loadDiffSeqCmd(m.client, m.activeTab, selected, m.fullFileDiff, m.diffReqSeq, silent)
 
 	case tabCommits:
 		commits := m.visibleCommits()
@@ -1180,9 +1341,15 @@ func (m Model) handleChangesKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		if len(files) == 0 {
 			return m, nil
 		}
+		f := files[m.fileIdx]
+		if f.IsStagedOnlyTracked() {
+			m.errMsg = "Arquivo possui apenas alteracoes preparadas (staged). Use Espaco/s para remover do indice antes de descartar."
+			m.status = ""
+			return m, nil
+		}
 		m.modal = modalDiscard
-		m.modalFile = files[m.fileIdx]
-		m.modalTarget = m.modalFile.Path
+		m.modalFile = f
+		m.modalTarget = f.Path
 		return m, nil
 	case key.Matches(msg, m.keys.Ignore):
 		if len(files) == 0 {
@@ -1335,18 +1502,19 @@ func (m Model) handleStashesKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		m.loading = true
-		return m, tea.Batch(m.spinner.Tick, stashApplyCmd(m.client, stashes[m.stashIdx].Ref))
+		return m, tea.Batch(m.spinner.Tick, stashApplyEntryCmd(m.client, stashes[m.stashIdx]))
 	case key.Matches(msg, m.keys.Pull):
 		if len(stashes) == 0 {
 			return m, nil
 		}
 		m.loading = true
-		return m, tea.Batch(m.spinner.Tick, stashPopRefCmd(m.client, stashes[m.stashIdx].Ref))
+		return m, tea.Batch(m.spinner.Tick, stashPopEntryCmd(m.client, stashes[m.stashIdx]))
 	case key.Matches(msg, m.keys.Discard):
 		if len(stashes) == 0 {
 			return m, nil
 		}
 		m.modal = modalDropStash
+		m.modalStash = stashes[m.stashIdx]
 		m.modalTarget = stashes[m.stashIdx].Ref
 		return m, nil
 	}
@@ -1514,6 +1682,10 @@ func (m Model) handleModalKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 				files := m.visibleFiles()
 				if len(files) > 0 {
 					f := files[m.fileIdx]
+					if !f.IsUntracked && !f.IsConflicted && !m.diffMatchesSelectedFile(f) {
+						m.status = "Aguarde o diff do arquivo selecionado carregar antes de agir por trecho"
+						return m, nil
+					}
 					if m.fullFileDiff && !f.IsUntracked && !f.IsConflicted {
 						m.status = "Modo arquivo completo: use 'S' para stage do arquivo ou 'a' para stage por trecho"
 						return m, nil
@@ -1545,6 +1717,10 @@ func (m Model) handleModalKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 				files := m.visibleFiles()
 				if len(files) > 0 {
 					f := files[m.fileIdx]
+					if !f.IsUntracked && !f.IsConflicted && !m.diffMatchesSelectedFile(f) {
+						m.status = "Aguarde o diff do arquivo selecionado carregar antes de descartar trecho"
+						return m, nil
+					}
 					if m.fullFileDiff && !f.IsUntracked && !f.IsConflicted {
 						m.status = "Pressione 'a' para voltar ao modo focado e descartar um trecho"
 						return m, nil
@@ -1612,6 +1788,28 @@ func (m Model) handleModalKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			}
 			m.loading = true
 			return m, tea.Batch(m.spinner.Tick, renameBranchCmd(m.client, oldName, newName))
+		default:
+			var cmd tea.Cmd
+			m.input, cmd = m.input.Update(msg)
+			return m, cmd
+		}
+
+	case modalTrackRemoteBranch:
+		switch k {
+		case "esc":
+			m.modal = modalNone
+			m.input.Blur()
+			return m, nil
+		case "enter":
+			localName := strings.TrimSpace(m.input.Value())
+			remoteRef := m.modalRemoteRef
+			m.modal = modalNone
+			m.input.Blur()
+			if localName == "" {
+				return m, nil
+			}
+			m.loading = true
+			return m, tea.Batch(m.spinner.Tick, createTrackingBranchCmd(m.client, localName, remoteRef))
 		default:
 			var cmd tea.Cmd
 			m.input, cmd = m.input.Update(msg)
@@ -1802,10 +2000,10 @@ func (m Model) handleModalKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			m.modal = modalNone
 			return m, nil
 		case "enter", "s", "S", "y", "Y":
-			ref := m.modalTarget
+			entry := m.modalStash
 			m.modal = modalNone
 			m.loading = true
-			return m, tea.Batch(m.spinner.Tick, stashDropCmd(m.client, ref))
+			return m, tea.Batch(m.spinner.Tick, stashDropEntryCmd(m.client, entry))
 		}
 		return m, nil
 
@@ -2000,6 +2198,8 @@ func (m Model) handleMouseWheel(msg tea.MouseWheelMsg) (tea.Model, tea.Cmd) {
 				m.lastListWheelAt = now
 				m.lastListWheelDir = delta
 				m.diffReqSeq++
+				m.clearLoadedDiff()
+				m.syncRightPane()
 				return m, diffDebounceCmd(m.diffReqSeq)
 			}
 		case tabBranches:

@@ -166,8 +166,10 @@ func TestDiffModal_VSCodeToggleAndClose(t *testing.T) {
 	m = updated.(Model)
 
 	updated, _ = m.Update(diffLoadedMsg{
-		path: "main.go",
-		diff: "diff --git a/main.go b/main.go\n--- a/main.go\n+++ b/main.go\n@@ -1,2 +1,2 @@\n-oldLine\n+newLine\n keep\n",
+		tab:    tabChanges,
+		path:   "main.go",
+		reqSeq: m.diffReqSeq,
+		diff:   "diff --git a/main.go b/main.go\n--- a/main.go\n+++ b/main.go\n@@ -1,2 +1,2 @@\n-oldLine\n+newLine\n keep\n",
 	})
 	m = updated.(Model)
 
@@ -508,7 +510,7 @@ func TestDiffModal_HunkNavigationAndDiscardModal(t *testing.T) {
 +new2
  end
 `
-	updated, _ = m.Update(diffLoadedMsg{path: "main.go", diff: twoHunkDiff})
+	updated, _ = m.Update(diffLoadedMsg{tab: tabChanges, path: "main.go", reqSeq: m.diffReqSeq, diff: twoHunkDiff})
 	m = updated.(Model)
 
 	updated, _ = m.Update(keySpecial(tea.KeyEnter))
@@ -615,19 +617,19 @@ func TestAutoRefresh_TickAndFocus_PreservesScrollAndSkipsDuringInputModal(t *tes
 		lines = append(lines, fmt.Sprintf("+line %d", i))
 	}
 	longDiff := strings.Join(lines, "\n") + "\n"
-	updated, _ = m.Update(diffLoadedMsg{path: "main.go", diff: longDiff})
+	updated, _ = m.Update(diffLoadedMsg{tab: tabChanges, path: "main.go", reqSeq: m.diffReqSeq, diff: longDiff})
 	m = updated.(Model)
 	m.viewport.SetYOffset(5)
 
 	// Silent diffLoadedMsg with same content should preserve scroll
-	updated, _ = m.Update(diffLoadedMsg{path: "main.go", diff: longDiff, silent: true})
+	updated, _ = m.Update(diffLoadedMsg{tab: tabChanges, path: "main.go", reqSeq: m.diffReqSeq, diff: longDiff, silent: true})
 	m = updated.(Model)
 	if m.viewport.YOffset() != 5 {
 		t.Fatalf("expected YOffset=5 preserved on unchanged silent diff, got %d", m.viewport.YOffset())
 	}
 
 	// Silent diffLoadedMsg with updated content should preserve scroll
-	updated, _ = m.Update(diffLoadedMsg{path: "main.go", diff: longDiff + "+extra\n", silent: true})
+	updated, _ = m.Update(diffLoadedMsg{tab: tabChanges, path: "main.go", reqSeq: m.diffReqSeq, diff: longDiff + "+extra\n", silent: true})
 	m = updated.(Model)
 	if m.viewport.YOffset() != 5 {
 		t.Fatalf("expected YOffset=5 preserved on updated silent diff, got %d", m.viewport.YOffset())
@@ -727,7 +729,7 @@ func TestFullFileDiffToggle_MainAndModal(t *testing.T) {
 			lines = append(lines, fmt.Sprintf(" line%d", i))
 		}
 	}
-	updated, _ = m.Update(diffLoadedMsg{path: "main.go", diff: strings.Join(lines, "\n") + "\n"})
+	updated, _ = m.Update(diffLoadedMsg{tab: tabChanges, path: "main.go", fullFile: true, reqSeq: m.diffReqSeq, diff: strings.Join(lines, "\n") + "\n"})
 	m = updated.(Model)
 
 	updated, _ = m.Update(keySpecial(tea.KeyEnter))
@@ -757,7 +759,7 @@ func TestMouseWheel_ScrollsRightPaneAndModals(t *testing.T) {
 	for i := 0; i < 60; i++ {
 		lines = append(lines, fmt.Sprintf("+line %d", i))
 	}
-	updated, _ := m.Update(diffLoadedMsg{path: "main.go", diff: strings.Join(lines, "\n") + "\n"})
+	updated, _ := m.Update(diffLoadedMsg{tab: tabChanges, path: "main.go", reqSeq: m.diffReqSeq, diff: strings.Join(lines, "\n") + "\n"})
 	m = updated.(Model)
 
 	// Scroll right pane with mouse wheel down (X=90 is inside right pane at width 120)
@@ -773,6 +775,10 @@ func TestMouseWheel_ScrollsRightPaneAndModals(t *testing.T) {
 	if m.fileIdx != 1 {
 		t.Fatalf("expected fileIdx=1 after mouse wheel down on left pane, got %d", m.fileIdx)
 	}
+
+	// Deliver diff for the newly selected file before scrolling modalDiffView
+	updated, _ = m.Update(diffLoadedMsg{tab: tabChanges, path: "README.md", reqSeq: m.diffReqSeq, diff: strings.Join(lines, "\n") + "\n"})
+	m = updated.(Model)
 
 	// Open modalDiffView and scroll with mouse wheel
 	updated, _ = m.Update(keySpecial(tea.KeyEnter))
@@ -1163,5 +1169,295 @@ func TestBranchesTab_IgnoresStaleCommitsLoadedMsg(t *testing.T) {
 	m = updated.(Model)
 	if m.commitsRef != "main" || len(m.commits) != 1 || m.commits[0].Subject != "main commit" {
 		t.Fatalf("stale feat/diff commits overwrote main: ref=%q commits=%+v", m.commitsRef, m.commits)
+	}
+}
+
+func TestDiffLoaded_SilentStaleResponseDroppedAndActionsBlocked(t *testing.T) {
+	m := setupLoadedTestModel()
+	diffA := "diff --git a/main.go b/main.go\n--- a/main.go\n+++ b/main.go\n@@ -1 +1 @@\n-oldA\n+newA\n"
+	diffB := "diff --git a/README.md b/README.md\n--- a/README.md\n+++ b/README.md\n@@ -1 +1 @@\n-oldB\n+newB\n"
+
+	seqA := m.diffReqSeq
+	// Move to file B (README.md) -> bumps diffReqSeq and clears loaded diff.
+	updated, _ := m.Update(keySpecial(tea.KeyDown))
+	m = updated.(Model)
+	seqB := m.diffReqSeq
+	if m.fileIdx != 1 || seqB == seqA {
+		t.Fatalf("expected fileIdx=1 and bumped seq, got idx=%d seqA=%d seqB=%d", m.fileIdx, seqA, seqB)
+	}
+
+	// Open diff modal before B finishes loading: hunk actions must be blocked.
+	updated, _ = m.Update(keySpecial(tea.KeyEnter))
+	m = updated.(Model)
+	if rendered := ansiSeqRe.ReplaceAllString(m.diffModalViewport.View(), ""); strings.Contains(rendered, "newA") {
+		t.Fatalf("stale A diff leaked under B title while loading:\n%s", rendered)
+	}
+	updated, stageBlockedCmd := m.Update(keyRune('s'))
+	m = updated.(Model)
+	if stageBlockedCmd != nil {
+		t.Fatalf("expected stage hunk blocked until B diff loads")
+	}
+	updated, discardBlockedCmd := m.Update(keyRune('x'))
+	m = updated.(Model)
+	if discardBlockedCmd != nil || m.modal != modalDiffView {
+		t.Fatalf("expected discard hunk blocked until B diff loads")
+	}
+
+	// Response for B arrives.
+	updated, _ = m.Update(diffLoadedMsg{tab: tabChanges, path: "README.md", reqSeq: seqB, diff: diffB})
+	m = updated.(Model)
+
+	// Late SILENT response for A arrives afterwards -> must be dropped completely.
+	updated, _ = m.Update(diffLoadedMsg{tab: tabChanges, path: "main.go", reqSeq: seqA, diff: diffA, silent: true})
+	m = updated.(Model)
+	if m.diffPath != "README.md" || m.diffText != diffB {
+		t.Fatalf("silent stale A overwrote B: path=%q diff=%q", m.diffPath, m.diffText)
+	}
+
+	// Wrong-tab response must also be dropped.
+	updated, _ = m.Update(diffLoadedMsg{tab: tabCommits, path: "README.md", reqSeq: seqB, diff: "wrong-tab", silent: true})
+	m = updated.(Model)
+	if m.diffText != diffB {
+		t.Fatalf("wrong-tab diff overwrote B: %q", m.diffText)
+	}
+
+	modalPlain := ansiSeqRe.ReplaceAllString(m.renderDiffModal(), "")
+	if !strings.Contains(modalPlain, "README.md") || !strings.Contains(modalPlain, "newB") || strings.Contains(modalPlain, "newA") {
+		t.Fatalf("diff modal title/content mismatch:\n%s", modalPlain)
+	}
+
+	// Discard hunk targets README.md (B), not main.go (A).
+	updated, _ = m.Update(keyRune('x'))
+	m = updated.(Model)
+	if m.modal != modalDiscardHunk || m.modalFile.Path != "README.md" || !strings.Contains(m.modalHunkPatch, "newB") {
+		t.Fatalf("discard hunk targeted wrong file/patch: modal=%v file=%q patch=%q", m.modal, m.modalFile.Path, m.modalHunkPatch)
+	}
+}
+
+func TestCommitsAutoRefresh_PreservesPaginationAndSelectionByHash(t *testing.T) {
+	dir := t.TempDir()
+	run := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, string(out))
+		}
+	}
+	run("init", "-b", "main")
+	run("config", "user.name", "Test")
+	run("config", "user.email", "t@e")
+	if err := os.WriteFile(filepath.Join(dir, "f.txt"), []byte("0\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	run("add", ".")
+	run("commit", "-m", "c0")
+
+	m := NewModel(git.NewClient(dir))
+	updated, _ := m.Update(tea.WindowSizeMsg{Width: 120, Height: 36})
+	m = updated.(Model)
+	updated, _ = m.Update(repoLoadedMsg{state: git.RepoState{RepoName: "ygg", Kind: git.KindNormal, Branch: "main"}})
+	m = updated.(Model)
+	updated, _ = m.Update(keyRune('3'))
+	m = updated.(Model)
+
+	makeCommits := func(prefix string, start, count int) []git.Commit {
+		out := make([]git.Commit, count)
+		for i := 0; i < count; i++ {
+			id := fmt.Sprintf("%s%03d", prefix, start+i)
+			out[i] = git.Commit{Hash: id, Subject: "commit " + id, Author: "A", RelativeDate: "1m"}
+		}
+		return out
+	}
+
+	page1 := makeCommits("h", 0, 50)
+	page2 := makeCommits("h", 50, 50)
+
+	updated, _ = m.Update(commitsLoadedMsg{ref: "", limit: 50, commits: page1})
+	m = updated.(Model)
+	updated, _ = m.Update(moreCommitsLoadedMsg{ref: "", skip: 50, commits: page2})
+	m = updated.(Model)
+	if len(m.commits) != 100 || !m.commitsHasMore {
+		t.Fatalf("expected 100 loaded commits with hasMore=true, got len=%d hasMore=%v", len(m.commits), m.commitsHasMore)
+	}
+
+	m.commitIdx = 75
+	selectedHash := m.commits[75].Hash
+
+	// Silent repo refresh must request the full loaded window (100, not 50).
+	updated, refreshCmd := m.Update(repoLoadedMsg{state: git.RepoState{RepoName: "ygg", Kind: git.KindNormal, Branch: "main"}, silent: true})
+	m = updated.(Model)
+	if refreshCmd == nil {
+		t.Fatalf("expected silent commit refresh cmd")
+	}
+	if refreshedMsg, ok := refreshCmd().(commitsLoadedMsg); !ok || refreshedMsg.limit != 100 {
+		t.Fatalf("expected silent commitsLoadedMsg with limit=100, got %#v", refreshedMsg)
+	}
+
+	// Same 100 commits: cursor remains at 75 on the same hash.
+	updated, _ = m.Update(commitsLoadedMsg{ref: "", limit: 100, commits: append([]git.Commit(nil), m.commits...), silent: true})
+	m = updated.(Model)
+	if m.commitIdx != 75 || m.commits[m.commitIdx].Hash != selectedHash {
+		t.Fatalf("unchanged refresh moved cursor: idx=%d hash=%q want=%q", m.commitIdx, m.commits[m.commitIdx].Hash, selectedHash)
+	}
+
+	// One new commit prepended: cursor follows the same commit to index 76.
+	withNew := append([]git.Commit{{Hash: "hnew", Subject: "new head", Author: "A", RelativeDate: "now"}}, m.commits[:99]...)
+	updated, _ = m.Update(commitsLoadedMsg{ref: "", limit: 100, commits: withNew, silent: true})
+	m = updated.(Model)
+	if len(m.commits) != 100 || !m.commitsHasMore {
+		t.Fatalf("expected 100 commits and hasMore=true after new commit, got len=%d hasMore=%v", len(m.commits), m.commitsHasMore)
+	}
+	if m.commitIdx != 76 || m.commits[m.commitIdx].Hash != selectedHash {
+		t.Fatalf("expected selected commit %q tracked at idx 76, got idx=%d hash=%q", selectedHash, m.commitIdx, m.commits[m.commitIdx].Hash)
+	}
+}
+
+func TestDiscardModal_StagedOnlyDisabledAndPartialCopyAccurate(t *testing.T) {
+	m := setupLoadedTestModel()
+	m.files = []git.FileStatus{
+		{Path: "staged_only.go", IsStaged: true, IndexStatus: 'M'},
+		{Path: "partial.go", IsStaged: true, IsUnstaged: true, IndexStatus: 'M', WorkStatus: 'M'},
+		{Path: "new_staged.go", IsStaged: true, IndexStatus: 'A'},
+		{Path: "untracked.go", IsUntracked: true, IndexStatus: '?', WorkStatus: '?'},
+	}
+
+	// Staged-only tracked file: discard must NOT open modal.
+	m.fileIdx = 0
+	updated, _ := m.Update(keyRune('x'))
+	m = updated.(Model)
+	if m.modal != modalNone || !strings.Contains(strings.ToLower(m.errMsg), "staged") {
+		t.Fatalf("expected staged-only discard disabled with clear error, got modal=%v err=%q", m.modal, m.errMsg)
+	}
+
+	// Partially staged file (MM): modal must state working-tree only and staged preserved.
+	m.fileIdx = 1
+	updated, _ = m.Update(keyRune('x'))
+	m = updated.(Model)
+	if m.modal != modalDiscard {
+		t.Fatalf("expected modalDiscard for MM file")
+	}
+	mmView := ansiSeqRe.ReplaceAllString(m.renderModal(), "")
+	if !strings.Contains(mmView, "copia de trabalho") || !strings.Contains(mmView, "preservadas") {
+		t.Fatalf("MM discard modal must explain what is discarded vs preserved:\n%s", mmView)
+	}
+	updated, _ = m.Update(keySpecial(tea.KeyEscape))
+	m = updated.(Model)
+
+	// Newly added staged file (A ): modal says removed from index and disk.
+	m.fileIdx = 2
+	updated, _ = m.Update(keyRune('x'))
+	m = updated.(Model)
+	addedView := ansiSeqRe.ReplaceAllString(m.renderModal(), "")
+	if !strings.Contains(addedView, "indice e do disco") {
+		t.Fatalf("A discard modal inaccurate:\n%s", addedView)
+	}
+	updated, _ = m.Update(keySpecial(tea.KeyEscape))
+	m = updated.(Model)
+
+	// Untracked file (??): modal says untracked removal.
+	m.fileIdx = 3
+	updated, _ = m.Update(keyRune('x'))
+	m = updated.(Model)
+	untrackedView := ansiSeqRe.ReplaceAllString(m.renderModal(), "")
+	if !strings.Contains(untrackedView, "nao rastreado") {
+		t.Fatalf("untracked discard modal inaccurate:\n%s", untrackedView)
+	}
+}
+
+func TestDropStashModal_ShowsHashAndUntrackedWarning(t *testing.T) {
+	m := setupLoadedTestModel()
+	m.stashes = []git.StashEntry{
+		{Index: 0, Ref: "stash@{0}", Hash: "deadbeef1234567890", Message: "wip", RelativeDate: "1m", HasUntracked: true, UntrackedCount: 2},
+	}
+
+	updated, _ := m.Update(keyRune('4'))
+	m = updated.(Model)
+	updated, _ = m.Update(keyRune('x'))
+	m = updated.(Model)
+
+	if m.modal != modalDropStash || m.modalStash.Hash != "deadbeef1234567890" {
+		t.Fatalf("expected modalDropStash storing full hash, got modal=%v stash=%+v", m.modal, m.modalStash)
+	}
+	view := ansiSeqRe.ReplaceAllString(m.renderModal(), "")
+	if !strings.Contains(view, "deadbee") || !strings.Contains(view, "2 arquivos nao rastreados") {
+		t.Fatalf("drop stash modal missing hash or untracked warning:\n%s", view)
+	}
+
+	// ErrStashChanged triggers reload.
+	updated, reloadCmd := m.Update(actionDoneMsg{err: git.ErrStashChanged})
+	m = updated.(Model)
+	if reloadCmd == nil || !strings.Contains(m.errMsg, "stashes mudou") {
+		t.Fatalf("expected reloadCmd and error message on ErrStashChanged, got cmd=%v err=%q", reloadCmd != nil, m.errMsg)
+	}
+}
+
+func TestBranchSwitch_OpensTrackRemoteModalOnConflict(t *testing.T) {
+	m := setupLoadedTestModel()
+	updated, _ := m.Update(actionDoneMsg{
+		err: &git.RemoteBranchConflictError{
+			RemoteRef:     "fork/feature",
+			LocalName:     "feature",
+			LocalUpstream: "origin/feature",
+		},
+	})
+	m = updated.(Model)
+	if m.modal != modalTrackRemoteBranch {
+		t.Fatalf("expected modalTrackRemoteBranch, got %v", m.modal)
+	}
+	if m.input.Value() != "fork-feature" {
+		t.Fatalf("expected suggested local name fork-feature, got %q", m.input.Value())
+	}
+	view := ansiSeqRe.ReplaceAllString(m.renderModal(), "")
+	if !strings.Contains(view, "origin/feature") || !strings.Contains(view, "fork/feature") {
+		t.Fatalf("track remote modal missing divergence details:\n%s", view)
+	}
+	updated, cmd := m.Update(keySpecial(tea.KeyEnter))
+	m = updated.(Model)
+	if cmd == nil || m.modal != modalNone {
+		t.Fatalf("expected createTrackingBranchCmd on Enter, got cmd=%v modal=%v", cmd != nil, m.modal)
+	}
+}
+
+func TestToggleStageCmd_UnstagesRenameBothPaths(t *testing.T) {
+	dir := t.TempDir()
+	run := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, string(out))
+		}
+	}
+	run("init", "-b", "main")
+	run("config", "user.name", "Test")
+	run("config", "user.email", "t@e")
+	if err := os.WriteFile(filepath.Join(dir, "old.txt"), []byte("hello rename\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	run("add", ".")
+	run("commit", "-m", "init")
+	run("mv", "old.txt", "new.txt")
+
+	client := git.NewClient(dir)
+	statuses, err := client.ListStatus(t.Context())
+	if err != nil || len(statuses) != 1 {
+		t.Fatalf("ListStatus: %+v err=%v", statuses, err)
+	}
+	msg := toggleStageCmd(client, statuses[0])().(actionDoneMsg)
+	if msg.err != nil {
+		t.Fatalf("toggleStageCmd failed: %v", msg.err)
+	}
+
+	after, err := client.ListStatus(t.Context())
+	if err != nil {
+		t.Fatalf("ListStatus after: %v", err)
+	}
+	for _, st := range after {
+		if st.IsStaged {
+			t.Fatalf("expected no staged deletion after unstaging rename, got %+v", after)
+		}
+	}
+	data, err := os.ReadFile(filepath.Join(dir, "new.txt"))
+	if err != nil || string(data) != "hello rename\n" {
+		t.Fatalf("expected new.txt preserved on disk, got %q err=%v", string(data), err)
 	}
 }

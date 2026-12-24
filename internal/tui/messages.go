@@ -35,6 +35,7 @@ type repoLoadedMsg struct {
 
 type commitsLoadedMsg struct {
 	ref     string
+	limit   int
 	commits []git.Commit
 	silent  bool
 	err     error
@@ -58,11 +59,13 @@ func diffDebounceCmd(seq int) tea.Cmd {
 }
 
 type diffLoadedMsg struct {
-	path   string
-	diff   string
-	reqSeq int
-	silent bool
-	err    error
+	tab      tabKind
+	path     string
+	diff     string
+	fullFile bool
+	reqSeq   int
+	silent   bool
+	err      error
 }
 
 type commitDiffLoadedMsg struct {
@@ -105,8 +108,15 @@ type deleteBranchErrMsg struct {
 type conflictFileLoadedMsg struct {
 	path     string
 	content  string
+	version  string
 	isBinary bool
 	err      error
+}
+
+type conflictSaveDoneMsg struct {
+	path    string
+	lastCmd string
+	err     error
 }
 
 type editorFinishedMsg struct {
@@ -152,13 +162,20 @@ func loadRepoWithSilentCmd(client *git.Client, includeRemote, silent bool) tea.C
 }
 
 func loadCommitsCmd(client *git.Client, ref string) tea.Cmd {
-	return loadCommitsWithSilentCmd(client, ref, false)
+	return loadCommitsWithLimitCmd(client, ref, commitPageSize, false)
 }
 
 func loadCommitsWithSilentCmd(client *git.Client, ref string, silent bool) tea.Cmd {
+	return loadCommitsWithLimitCmd(client, ref, commitPageSize, silent)
+}
+
+func loadCommitsWithLimitCmd(client *git.Client, ref string, limit int, silent bool) tea.Cmd {
+	if limit <= 0 {
+		limit = commitPageSize
+	}
 	return func() tea.Msg {
-		commits, err := client.ListCommits(context.Background(), ref, 50)
-		return commitsLoadedMsg{ref: ref, commits: commits, silent: silent, err: err}
+		commits, err := client.ListCommits(context.Background(), ref, limit)
+		return commitsLoadedMsg{ref: ref, limit: limit, commits: commits, silent: silent, err: err}
 	}
 }
 
@@ -170,17 +187,17 @@ func loadMoreCommitsCmd(client *git.Client, ref string, skip, limit int) tea.Cmd
 }
 
 func loadDiffCmd(client *git.Client, file git.FileStatus, fullFile bool) tea.Cmd {
-	return loadDiffSeqCmd(client, file, fullFile, 0, false)
+	return loadDiffSeqCmd(client, tabChanges, file, fullFile, 0, false)
 }
 
 func loadDiffWithSilentCmd(client *git.Client, file git.FileStatus, fullFile, silent bool) tea.Cmd {
-	return loadDiffSeqCmd(client, file, fullFile, 0, silent)
+	return loadDiffSeqCmd(client, tabChanges, file, fullFile, 0, silent)
 }
 
-func loadDiffSeqCmd(client *git.Client, file git.FileStatus, fullFile bool, reqSeq int, silent bool) tea.Cmd {
+func loadDiffSeqCmd(client *git.Client, tab tabKind, file git.FileStatus, fullFile bool, reqSeq int, silent bool) tea.Cmd {
 	return func() tea.Msg {
 		diff, err := client.DiffFileWithContext(context.Background(), file, fullFile)
-		return diffLoadedMsg{path: file.Path, diff: diff, reqSeq: reqSeq, silent: silent, err: err}
+		return diffLoadedMsg{tab: tab, path: file.Path, diff: diff, fullFile: fullFile, reqSeq: reqSeq, silent: silent, err: err}
 	}
 }
 
@@ -238,6 +255,9 @@ func switchBranchCmd(client *git.Client, name string) tea.Cmd {
 func stashAndSwitchCmd(client *git.Client, name string) tea.Cmd {
 	return func() tea.Msg {
 		ctx := context.Background()
+		if err := client.CheckBranchSwitch(ctx, name); err != nil {
+			return actionDoneMsg{lastCmd: client.LastCommand(), err: err}
+		}
 		if err := client.StashPush(ctx, "ygg: stash automatico antes de trocar para "+name); err != nil {
 			return actionDoneMsg{lastCmd: client.LastCommand(), err: err}
 		}
@@ -245,6 +265,15 @@ func stashAndSwitchCmd(client *git.Client, name string) tea.Cmd {
 			return actionDoneMsg{lastCmd: client.LastCommand(), err: err}
 		}
 		return actionDoneMsg{message: fmt.Sprintf("Stash salvo e branch alterada para %s", name), lastCmd: client.LastCommand()}
+	}
+}
+
+func createTrackingBranchCmd(client *git.Client, localName, remoteRef string) tea.Cmd {
+	return func() tea.Msg {
+		if err := client.CreateTrackingBranch(context.Background(), localName, remoteRef); err != nil {
+			return actionDoneMsg{lastCmd: client.LastCommand(), err: err}
+		}
+		return actionDoneMsg{message: fmt.Sprintf("Branch local %s criada acompanhando %s", localName, remoteRef), lastCmd: client.LastCommand()}
 	}
 }
 
@@ -311,10 +340,14 @@ func toggleStageCmd(client *git.Client, file git.FileStatus) tea.Cmd {
 	return func() tea.Msg {
 		ctx := context.Background()
 		if file.IsStaged && !file.IsUnstaged && !file.IsConflicted {
-			if err := client.UnstageFile(ctx, file.Path); err != nil {
+			if err := client.UnstageFileStatus(ctx, file); err != nil {
 				return actionDoneMsg{lastCmd: client.LastCommand(), err: err}
 			}
-			return actionDoneMsg{message: fmt.Sprintf("Removido do stage: %s", file.Path), lastCmd: client.LastCommand()}
+			label := file.Path
+			if file.IndexStatus == 'R' && file.OldPath != "" {
+				label = file.OldPath + " -> " + file.Path
+			}
+			return actionDoneMsg{message: fmt.Sprintf("Removido do stage: %s", label), lastCmd: client.LastCommand()}
 		}
 		if err := client.StageFile(ctx, file.Path); err != nil {
 			return actionDoneMsg{lastCmd: client.LastCommand(), err: err}
@@ -404,12 +437,30 @@ func stashApplyCmd(client *git.Client, ref string) tea.Cmd {
 	}
 }
 
+func stashApplyEntryCmd(client *git.Client, entry git.StashEntry) tea.Cmd {
+	return func() tea.Msg {
+		if err := client.StashApplyEntry(context.Background(), entry); err != nil {
+			return actionDoneMsg{lastCmd: client.LastCommand(), err: err}
+		}
+		return actionDoneMsg{message: fmt.Sprintf("Stash aplicado: %s", entry.Ref), lastCmd: client.LastCommand()}
+	}
+}
+
 func stashPopRefCmd(client *git.Client, ref string) tea.Cmd {
 	return func() tea.Msg {
 		if err := client.StashPopRef(context.Background(), ref); err != nil {
 			return actionDoneMsg{lastCmd: client.LastCommand(), err: err}
 		}
 		return actionDoneMsg{message: fmt.Sprintf("Stash restaurado (pop): %s", ref), lastCmd: client.LastCommand()}
+	}
+}
+
+func stashPopEntryCmd(client *git.Client, entry git.StashEntry) tea.Cmd {
+	return func() tea.Msg {
+		if err := client.StashPopEntry(context.Background(), entry); err != nil {
+			return actionDoneMsg{lastCmd: client.LastCommand(), err: err}
+		}
+		return actionDoneMsg{message: fmt.Sprintf("Stash restaurado (pop): %s", entry.Ref), lastCmd: client.LastCommand()}
 	}
 }
 
@@ -422,12 +473,24 @@ func stashDropCmd(client *git.Client, ref string) tea.Cmd {
 	}
 }
 
+func stashDropEntryCmd(client *git.Client, entry git.StashEntry) tea.Cmd {
+	return func() tea.Msg {
+		if err := client.StashDropEntry(context.Background(), entry); err != nil {
+			return actionDoneMsg{lastCmd: client.LastCommand(), err: err}
+		}
+		return actionDoneMsg{message: fmt.Sprintf("Stash descartado: %s", entry.Ref), lastCmd: client.LastCommand()}
+	}
+}
+
 func discardFileCmd(client *git.Client, file git.FileStatus) tea.Cmd {
 	return func() tea.Msg {
 		if err := client.DiscardFile(context.Background(), file); err != nil {
 			return actionDoneMsg{lastCmd: client.LastCommand(), err: err}
 		}
-		return actionDoneMsg{message: fmt.Sprintf("Alteracoes descartadas: %s", file.Path), lastCmd: client.LastCommand()}
+		if file.IsUntracked || (file.IsStaged && !file.IsUnstaged && file.IndexStatus == 'A') {
+			return actionDoneMsg{message: fmt.Sprintf("Arquivo removido: %s", file.Path), lastCmd: client.LastCommand()}
+		}
+		return actionDoneMsg{message: fmt.Sprintf("Alteracoes da copia de trabalho descartadas: %s", file.Path), lastCmd: client.LastCommand()}
 	}
 }
 
@@ -446,17 +509,15 @@ func resolveConflictCmd(client *git.Client, path string, side git.ConflictSide) 
 
 func loadConflictFileCmd(client *git.Client, path string) tea.Cmd {
 	return func() tea.Msg {
-		content, isBin, err := client.ReadConflictFile(context.Background(), path)
-		return conflictFileLoadedMsg{path: path, content: content, isBinary: isBin, err: err}
+		snap, err := client.ReadConflictSnapshot(context.Background(), path)
+		return conflictFileLoadedMsg{path: path, content: snap.Content, version: snap.Version, isBinary: snap.IsBinary, err: err}
 	}
 }
 
-func saveResolvedConflictCmd(client *git.Client, path, content string) tea.Cmd {
+func saveResolvedConflictCmd(client *git.Client, path, expectedVersion, content string) tea.Cmd {
 	return func() tea.Msg {
-		if err := client.SaveResolvedConflict(context.Background(), path, content); err != nil {
-			return actionDoneMsg{lastCmd: client.LastCommand(), err: err}
-		}
-		return actionDoneMsg{message: fmt.Sprintf("Conflito salvo e preparado: %s", path), lastCmd: client.LastCommand()}
+		err := client.SaveResolvedConflict(context.Background(), path, expectedVersion, content)
+		return conflictSaveDoneMsg{path: path, lastCmd: client.LastCommand(), err: err}
 	}
 }
 

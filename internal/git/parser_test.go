@@ -239,15 +239,16 @@ func TestParseCommitFiles(t *testing.T) {
 }
 
 func TestParseStashes(t *testing.T) {
-	raw := "stash@{0}\x1fWIP on main: feat x\x1f5 minutes ago\x00\nstash@{1}\x1fOn feat: backup\x1f2 days ago\x00\n"
+	raw := "stash@{0}\x1faaa1111\x1fp1 p2 p3\x1fWIP on main: feat x\x1f5 minutes ago\x00\n" +
+		"stash@{1}\x1fOn feat: backup\x1f2 days ago\x00\n"
 	stashes := parseStashes([]byte(raw))
 	if len(stashes) != 2 {
 		t.Fatalf("got %d stashes, want 2", len(stashes))
 	}
-	if stashes[0].Index != 0 || stashes[0].Ref != "stash@{0}" || stashes[0].Message != "WIP on main: feat x" {
+	if stashes[0].Index != 0 || stashes[0].Ref != "stash@{0}" || stashes[0].Hash != "aaa1111" || len(stashes[0].parentHashes) != 3 || stashes[0].Message != "WIP on main: feat x" {
 		t.Errorf("stashes[0] unexpected: %+v", stashes[0])
 	}
-	if stashes[1].Index != 1 || stashes[1].Ref != "stash@{1}" || stashes[1].RelativeDate != "2 days ago" {
+	if stashes[1].Index != 1 || stashes[1].Ref != "stash@{1}" || stashes[1].Hash != "" || stashes[1].RelativeDate != "2 days ago" {
 		t.Errorf("stashes[1] unexpected: %+v", stashes[1])
 	}
 }
