@@ -336,6 +336,20 @@ func abortOpCmd(client *git.Client, op git.ActiveOpKind) tea.Cmd {
 	}
 }
 
+func unstageFileCmd(client *git.Client, file git.FileStatus) tea.Cmd {
+	return func() tea.Msg {
+		ctx := context.Background()
+		if err := client.UnstageFileStatus(ctx, file); err != nil {
+			return actionDoneMsg{lastCmd: client.LastCommand(), err: err}
+		}
+		label := file.Path
+		if file.IndexStatus == 'R' && file.OldPath != "" {
+			label = file.OldPath + " -> " + file.Path
+		}
+		return actionDoneMsg{message: fmt.Sprintf("Removido do stage: %s", label), lastCmd: client.LastCommand()}
+	}
+}
+
 func toggleStageCmd(client *git.Client, file git.FileStatus) tea.Cmd {
 	return func() tea.Msg {
 		ctx := context.Background()

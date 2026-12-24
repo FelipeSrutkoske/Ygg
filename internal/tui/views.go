@@ -1110,24 +1110,65 @@ func (m Model) renderModal() string {
 			m.styles.itemMuted.Render("Enter: criar e trocar   Esc: cancelar")
 
 	case modalDiscard:
-		var detail string
-		switch {
-		case m.modalFile.IsUntracked:
-			detail = m.styles.modalWarn.Render(fmt.Sprintf("Remover permanentemente o arquivo nao rastreado '%s'?", m.modalTarget)) + "\n" +
-				"O arquivo sera excluido do disco. Esta acao nao pode ser desfeita."
-		case m.modalFile.IsStaged && !m.modalFile.IsUnstaged && m.modalFile.IndexStatus == 'A':
-			detail = m.styles.modalWarn.Render(fmt.Sprintf("Remover o novo arquivo preparado '%s' do indice e do disco?", m.modalTarget)) + "\n" +
-				"Esta acao nao pode ser desfeita."
-		case m.modalFile.IsStaged && m.modalFile.IsUnstaged:
-			detail = m.styles.modalWarn.Render(fmt.Sprintf("Descartar apenas as alteracoes da copia de trabalho em '%s'?", m.modalTarget)) + "\n" +
-				"As alteracoes ja preparadas no indice (staged) serao preservadas.\nEsta acao nao pode ser desfeita."
-		default:
-			detail = m.styles.modalWarn.Render(fmt.Sprintf("Descartar as alteracoes da copia de trabalho em '%s'?", m.modalTarget)) + "\n" +
-				"O arquivo sera restaurado a partir do indice/HEAD.\nEsta acao nao pode ser desfeita."
+		preview := git.PreviewFileAction(m.modalFile, git.ActionDiscard)
+		target := m.modalTarget
+		if m.modalFile.IndexStatus == 'R' && m.modalFile.OldPath != "" {
+			target = m.modalFile.OldPath + " -> " + m.modalFile.Path
 		}
+		wrapW := max(30, min(80, m.width-12))
+		wrap := lipgloss.NewStyle().Width(wrapW)
 		body = m.styles.modalTitle.Render("Descartar alteracoes") + "\n\n" +
-			detail + "\n\n" +
+			wrap.Render(m.styles.modalWarn.Render(fmt.Sprintf("Confirmar descarte em '%s'?", target))) + "\n" +
+			wrap.Render("No indice (staged): "+preview.IndexText) + "\n" +
+			wrap.Render("Na copia de trabalho: "+preview.WorkText) + "\n" +
+			"Esta acao nao pode ser desfeita.\n\n" +
 			m.styles.itemMuted.Render("Enter/s: descartar   Esc/n: cancelar")
+
+	case modalActionPreview:
+		target := m.modalTarget
+		if m.modalFile.IndexStatus == 'R' && m.modalFile.OldPath != "" {
+			target = m.modalFile.OldPath + " -> " + m.modalFile.Path
+		} else if m.modalFile.IndexStatus == 'C' && m.modalFile.OldPath != "" {
+			target = m.modalFile.OldPath + " -> " + m.modalFile.Path + " (copia)"
+		}
+		wrapW := max(30, min(84, m.width-12))
+		wrap := lipgloss.NewStyle().Width(wrapW)
+		primary := git.PreviewFileAction(m.modalFile, m.modalAction)
+		lines := []string{
+			wrap.Render(m.styles.modalTitle.Render("Previa do efeito :: " + target)),
+			"",
+			wrap.Render(m.styles.aheadBehind.Render("Acao principal: " + primary.ActionLabel)),
+			wrap.Render("  No indice (staged): " + primary.IndexText),
+			wrap.Render("  Na copia de trabalho: " + primary.WorkText),
+		}
+		controls := "Enter/s: confirmar   Esc/v: cancelar"
+		if m.modalFile.IsStaged && m.modalFile.IsUnstaged && !m.modalFile.IsConflicted && m.modalAction != git.ActionUnstage {
+			unstage := git.PreviewFileAction(m.modalFile, git.ActionUnstage)
+			lines = append(lines,
+				"",
+				wrap.Render(m.styles.itemNormal.Render("[u] "+unstage.ActionLabel)),
+				wrap.Render(m.styles.itemMuted.Render("  No indice (staged): "+unstage.IndexText)),
+				wrap.Render(m.styles.itemMuted.Render("  Na copia de trabalho: "+unstage.WorkText)),
+			)
+			controls = "Enter/s: stage   u: unstage   x: descartar   Esc/v: cancelar"
+		}
+		if m.modalAction != git.ActionDiscard {
+			discard := git.PreviewFileAction(m.modalFile, git.ActionDiscard)
+			lines = append(lines, "", wrap.Render(m.styles.itemNormal.Render("[x] "+discard.ActionLabel)))
+			if discard.Allowed {
+				lines = append(lines,
+					wrap.Render(m.styles.itemMuted.Render("  No indice (staged): "+discard.IndexText)),
+					wrap.Render(m.styles.itemMuted.Render("  Na copia de trabalho: "+discard.WorkText)),
+				)
+				if !strings.Contains(controls, "x: descartar") {
+					controls = "Enter/s: confirmar   x: descartar   Esc/v: cancelar"
+				}
+			} else {
+				lines = append(lines, wrap.Render(m.styles.modalWarn.Render("  Indisponivel: "+discard.Reason)))
+			}
+		}
+		lines = append(lines, "", wrap.Render(m.styles.itemMuted.Render(controls)))
+		body = strings.Join(lines, "\n")
 
 	case modalDiscardHunk:
 		body = m.styles.modalTitle.Render("Descartar hunk") + "\n\n" +
@@ -1291,6 +1332,7 @@ func (m Model) renderHelpGuideContent(width int) string {
 		{"c", "Fazer commit"},
 		{"z", "Guardar em stash"},
 		{"x", "Descartar alteracoes"},
+		{"v", "Previa de efeito (indice/disco)"},
 		{"i", "Adicionar ao .gitignore"},
 		{"e", "Abrir no $EDITOR"},
 	}

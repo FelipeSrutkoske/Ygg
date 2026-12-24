@@ -1461,3 +1461,82 @@ func TestToggleStageCmd_UnstagesRenameBothPaths(t *testing.T) {
 		t.Fatalf("expected new.txt preserved on disk, got %q err=%v", string(data), err)
 	}
 }
+
+func TestActionPreviewModal_RenameAndPartialChanges(t *testing.T) {
+	m := setupLoadedTestModel()
+	m.files = []git.FileStatus{
+		{Path: "new.txt", OldPath: "old.txt", IndexStatus: 'R', WorkStatus: ' ', IsStaged: true},
+		{Path: "new2.txt", OldPath: "old2.txt", IndexStatus: 'R', WorkStatus: 'M', IsStaged: true, IsUnstaged: true},
+		{Path: "both.go", IndexStatus: 'M', WorkStatus: 'M', IsStaged: true, IsUnstaged: true},
+		{Path: "simple.go", IndexStatus: ' ', WorkStatus: 'M', IsUnstaged: true},
+	}
+
+	// Rename (R ): pressing 's' opens preview modal before unstaging.
+	m.fileIdx = 0
+	updated, cmd := m.Update(keyRune('s'))
+	m = updated.(Model)
+	if m.modal != modalActionPreview || cmd != nil {
+		t.Fatalf("expected modalActionPreview without immediate cmd for R rename, got modal=%v cmd=%v", m.modal, cmd != nil)
+	}
+	rView := ansiSeqRe.ReplaceAllString(m.renderModal(), "")
+	for _, want := range []string{"old.txt -> new.txt", "No indice (staged):", "Na copia de trabalho:", "nao rastreado", "Indisponivel:"} {
+		if !strings.Contains(rView, want) {
+			t.Errorf("R preview modal missing %q:\n%s", want, rView)
+		}
+	}
+	updated, _ = m.Update(keySpecial(tea.KeyEscape))
+	m = updated.(Model)
+	if m.modal != modalNone {
+		t.Fatalf("expected Esc to close action preview")
+	}
+
+	// Confirming R unstage executes command.
+	updated, _ = m.Update(keyRune('s'))
+	m = updated.(Model)
+	updated, unstageCmd := m.Update(keySpecial(tea.KeyEnter))
+	m = updated.(Model)
+	if unstageCmd == nil || m.modal != modalNone {
+		t.Fatalf("expected unstage command after confirming preview")
+	}
+
+	// Rename + edit (RM): preview shows stage, unstage, and discard outcomes.
+	m.fileIdx = 1
+	updated, _ = m.Update(keyRune('s'))
+	m = updated.(Model)
+	rmView := ansiSeqRe.ReplaceAllString(m.renderModal(), "")
+	for _, want := range []string{"old2.txt -> new2.txt", "Preparar (stage)", "[u] Remover do indice", "[x] Descartar alteracoes"} {
+		if !strings.Contains(rmView, want) {
+			t.Errorf("RM preview modal missing %q:\n%s", want, rmView)
+		}
+	}
+	updated, _ = m.Update(keySpecial(tea.KeyEscape))
+	m = updated.(Model)
+
+	// Partial edit (MM): pressing 'u' inside preview runs unstage directly.
+	m.fileIdx = 2
+	updated, _ = m.Update(keyRune('s'))
+	m = updated.(Model)
+	if m.modal != modalActionPreview {
+		t.Fatalf("expected modalActionPreview for MM")
+	}
+	updated, mmUnstageCmd := m.Update(keyRune('u'))
+	m = updated.(Model)
+	if mmUnstageCmd == nil || m.modal != modalNone {
+		t.Fatalf("expected unstage cmd from 'u' inside MM preview")
+	}
+
+	// Simple unstaged file: 's' acts immediately; 'v' opens preview explicitly.
+	m.fileIdx = 3
+	updated, _ = m.Update(keyRune('v'))
+	m = updated.(Model)
+	if m.modal != modalActionPreview {
+		t.Fatalf("expected 'v' on Changes tab to open modalActionPreview")
+	}
+	updated, _ = m.Update(keySpecial(tea.KeyEscape))
+	m = updated.(Model)
+	updated, simpleCmd := m.Update(keyRune('s'))
+	m = updated.(Model)
+	if m.modal != modalNone || simpleCmd == nil {
+		t.Fatalf("expected simple ' M' file to stage immediately on 's'")
+	}
+}

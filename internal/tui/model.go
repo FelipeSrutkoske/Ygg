@@ -47,6 +47,7 @@ const (
 	modalAPIKey
 	modalDiscard
 	modalDiscardHunk
+	modalActionPreview
 	modalCreateStash
 	modalDropStash
 	modalAbortOp
@@ -111,6 +112,7 @@ type Model struct {
 	modalLocalUpstream string
 	modalStash         git.StashEntry
 	modalFile          git.FileStatus
+	modalAction        git.FileAction
 	modalHunkPatch     string
 	modalHunkStaged    bool
 	returnToDiff       bool
@@ -1296,8 +1298,26 @@ func (m Model) handleChangesKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		if len(files) == 0 {
 			return m, nil
 		}
+		f := files[m.fileIdx]
+		if git.NeedsStagePreview(f) {
+			m.modal = modalActionPreview
+			m.modalFile = f
+			m.modalAction = git.PrimaryToggleAction(f)
+			m.modalTarget = f.Path
+			return m, nil
+		}
 		m.loading = true
-		return m, tea.Batch(m.spinner.Tick, toggleStageCmd(m.client, files[m.fileIdx]))
+		return m, tea.Batch(m.spinner.Tick, toggleStageCmd(m.client, f))
+	case key.Matches(msg, m.keys.RevertCommit):
+		if len(files) == 0 {
+			return m, nil
+		}
+		f := files[m.fileIdx]
+		m.modal = modalActionPreview
+		m.modalFile = f
+		m.modalAction = git.PrimaryToggleAction(f)
+		m.modalTarget = f.Path
+		return m, nil
 	case key.Matches(msg, m.keys.StageAll):
 		if len(m.files) == 0 {
 			return m, nil
@@ -1968,6 +1988,49 @@ func (m Model) handleModalKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			m.modal = modalNone
 			m.loading = true
 			return m, tea.Batch(m.spinner.Tick, discardFileCmd(m.client, f))
+		}
+		return m, nil
+
+	case modalActionPreview:
+		f := m.modalFile
+		switch k {
+		case "esc", "n", "N", "q", "v":
+			m.modal = modalNone
+			return m, nil
+		case "enter", "s", "S":
+			preview := git.PreviewFileAction(f, m.modalAction)
+			if !preview.Allowed {
+				m.errMsg = preview.Reason
+				m.modal = modalNone
+				return m, nil
+			}
+			m.modal = modalNone
+			m.loading = true
+			switch m.modalAction {
+			case git.ActionUnstage:
+				return m, tea.Batch(m.spinner.Tick, unstageFileCmd(m.client, f))
+			case git.ActionDiscard:
+				return m, tea.Batch(m.spinner.Tick, discardFileCmd(m.client, f))
+			default:
+				return m, tea.Batch(m.spinner.Tick, toggleStageCmd(m.client, f))
+			}
+		case "u":
+			if f.IsStaged && !f.IsConflicted {
+				m.modal = modalNone
+				m.loading = true
+				return m, tea.Batch(m.spinner.Tick, unstageFileCmd(m.client, f))
+			}
+			return m, nil
+		case "x":
+			preview := git.PreviewFileAction(f, git.ActionDiscard)
+			if !preview.Allowed {
+				m.errMsg = preview.Reason
+				m.modal = modalNone
+				return m, nil
+			}
+			m.modal = modalDiscard
+			m.modalTarget = f.Path
+			return m, nil
 		}
 		return m, nil
 
