@@ -7,6 +7,7 @@ require (
 	charm.land/bubbletea/v2 v2.1.1
 	charm.land/lipgloss/v2 v2.1.0
 	github.com/charmbracelet/x/exp/charmtone v0.1.1
+	golang.org/x/mod v0.27.0
 )
 
 require (

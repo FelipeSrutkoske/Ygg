@@ -2,15 +2,23 @@
 
 **Ygg** é um gerenciador visual de Git para o terminal (TUI), feito em Go, pensado para ser limpo, intuitivo e amigável tanto para iniciantes quanto para o uso diário.
 
-## Instalação
+## Instalar e atualizar
 
-Certifique-se de ter o **Go** e o **Git** instalados no sistema e execute:
+Com Go 1.27.3 ou superior e Make, execute na raiz do repositório
 
-```bash
-go install github.com/FelipeSrutkoske/Ygg@latest
+```sh
+make install
+ygg --version
+ygg .
+ygg update --check
+ygg update
 ```
 
-> **Dica:** como o nome do módulo termina em `Ygg`, o `go install` gera o binário `Ygg` em `$GOPATH/bin`. Se preferir chamar com `ygg` em minúsculo no terminal, você pode compilar diretamente com `go build -o "$(go env GOPATH)/bin/ygg" .` ou criar um alias/symlink.
+`make install` compila esta cópia e mostra a versão e o destino. Inclua `~/.local/bin` no `PATH` ou escolha outro diretório com `make install INSTALL_DIR="$HOME/bin"`.
+
+`ygg update --check` consulta a versão publicada sem instalar. `ygg update` e `ygg upgrade` mostram a versão atual, a encontrada e o destino. Se houver uma versão mais nova, a CLI usa o Go para compilá-la em uma pasta temporária, verifica o módulo e a versão e substitui o executável em uso. Em caso de falha, a cópia anterior continua disponível. Sem uma tag, a versão do Go inclui a data e o identificador do commit.
+
+Use `ygg ./update` para abrir um repositório chamado `update`. Se você usou `go install github.com/FelipeSrutkoske/Ygg@latest`, o Go criou `Ygg` com maiúscula. Confira `command -v ygg` antes de atualizar caso existam várias cópias.
 
 ## Uso
 
@@ -137,6 +145,7 @@ Opções e comandos disponíveis:
 .
 ├── main.go              # Ponto de entrada e parsing de flags/argumentos
 ├── internal/
+│   ├── selfupdate/      # Consulta e instalação da CLI
 │   ├── git/             # Cliente Git via os/exec e parsers de status/diff
 │   └── tui/             # Interface terminal em Bubble Tea v2 e Lip Gloss v2
 ├── go.mod
